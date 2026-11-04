@@ -75,21 +75,16 @@ MIDDLEWARE = [
 
 ROOT_URLCONF = "carbonsentry.urls"
 
-CORS_ALLOWED_ORIGINS = [
-    "http://localhost:3000",
-    "http://localhost:5173",
-    "https://carbonsentry.bessypbabu.online",
-    "https://www.carbonsentry.bessypbabu.online",
-    "https://carbonsentry.vercel.app",
-    
-        
-]
+def _csv_env(name, default):
+    return [item.strip() for item in os.getenv(name, default).split(",") if item.strip()]
 
-CSRF_TRUSTED_ORIGINS = [
-    "https://www.carbonsentry.bessypbabu.online",
-    "https://carbonsentry.bessypbabu.online",
-    "https://carbonsentry.vercel.app",
-]
+
+CORS_ALLOWED_ORIGINS = _csv_env(
+    "CORS_ALLOWED_ORIGINS",
+    "http://localhost,http://localhost:3000,http://localhost:5173",
+)
+
+CSRF_TRUSTED_ORIGINS = _csv_env("CSRF_TRUSTED_ORIGINS", "http://localhost")
 
 # CORS_ALLOW_ALL_ORIGINS = False
 
@@ -335,4 +330,4 @@ CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
 
 GEMINI_API_KEY =os.getenv('GEMINI_API_KEY')
 
-GRAFANA_URL = os.getenv("GRAFANA_URL", "https://www.carbonsentry.bessypbabu.online/grafana")
+GRAFANA_URL = os.getenv("GRAFANA_URL", "http://localhost/grafana/")
