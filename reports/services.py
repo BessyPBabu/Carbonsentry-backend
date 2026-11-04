@@ -60,7 +60,7 @@ class ReportGenerator:
                 date_to=date_to,
             )
             return _sanitize_for_json(data)
-        except Exception as exc:
+        except Exception:
             logger.exception("report.generate_failed | type=%s org=%s", report_type, organization.id)
             raise
 
