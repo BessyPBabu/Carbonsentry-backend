@@ -245,13 +245,6 @@ class ValidationOrchestrator:
             )
             return  
 
-        try:
-            from ..metrics import manual_review_queue_size
-            count = ManualReviewQueue.objects.filter(status="pending").count()
-            manual_review_queue_size.set(count)
-        except Exception as exc:
-            logger.warning("orchestrator: manual_review_queue_size gauge update failed — %s", exc)
-
     def _step(self, validation, step: str):
         try:
             validation.current_step = step
