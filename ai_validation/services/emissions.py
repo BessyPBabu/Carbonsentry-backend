@@ -65,17 +65,15 @@ def _in_range(reference, date_from, date_to):
     return True
 
 
-def select_emission_documents(vendor, as_of=None, date_from=None, date_to=None):
-    if as_of is None:
-        as_of = date.today()
-
-    candidates = ExtractedMetadata.objects.filter(
-        document__vendor=vendor,
+def _candidate_metadata():
+    return ExtractedMetadata.objects.filter(
         document__status__in=COUNTED_DOCUMENT_STATUSES,
         document_validation__status='completed',
         co2_value__isnull=False,
     ).select_related('document', 'document__document_type', 'document_validation')
 
+
+def _build_selection(candidates, as_of, date_from, date_to):
     latest_per_type = {}
     for meta in candidates:
         expiry = _expiry_date(meta)
@@ -114,3 +112,26 @@ def select_emission_documents(vendor, as_of=None, date_from=None, date_to=None):
 
     selection.total_tonnes = total
     return selection
+
+
+def select_emission_documents(vendor, as_of=None, date_from=None, date_to=None):
+    if as_of is None:
+        as_of = date.today()
+
+    candidates = _candidate_metadata().filter(document__vendor=vendor)
+    return _build_selection(candidates, as_of, date_from, date_to)
+
+
+def select_organization_emissions(organization, as_of=None):
+    if as_of is None:
+        as_of = date.today()
+
+    by_vendor = {}
+    candidates = _candidate_metadata().filter(document__vendor__organization=organization)
+    for meta in candidates:
+        by_vendor.setdefault(meta.document.vendor_id, []).append(meta)
+
+    return {
+        vendor_id: _build_selection(metas, as_of, None, None)
+        for vendor_id, metas in by_vendor.items()
+    }
