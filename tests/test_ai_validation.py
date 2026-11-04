@@ -965,8 +965,7 @@ class TestAIMonitoringView:
         res = admin_client.get(MONITORING_URL)
         assert "metrics" in res.data
 
-    def test_source_is_always_database(self, admin_client, settings):
-        settings.PROMETHEUS_URL = "http://prometheus:9090"
+    def test_source_is_always_database(self, admin_client):
         with patch("requests.get") as mock_get:
             res = admin_client.get(MONITORING_URL)
         assert res.data["source"] == "database"

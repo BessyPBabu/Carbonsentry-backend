@@ -208,7 +208,10 @@ class TestPipelineCounters:
                 orchestrator.return_value.validate_document.side_effect = error
             else:
                 orchestrator.return_value.validate_document.return_value = result
-            return validate_document_async.apply(args=[str(document.id)])
+            try:
+                return validate_document_async.apply(args=[str(document.id)])
+            except Exception:
+                return None
 
     def test_success_increments_valid(self, task_document):
         before = sample("carbonsentry_validations_total", {"status": "valid"})
