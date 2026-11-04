@@ -18,5 +18,4 @@ PASSWORD_HASHERS = ["django.contrib.auth.hashers.MD5PasswordHasher"]
 CHANNEL_LAYERS = {"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}}
 
 
-PROMETHEUS_URL = ""   # force DB fallback in tests
 GRAFANA_URL    = ""

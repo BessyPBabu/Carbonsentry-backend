@@ -44,10 +44,12 @@ active_validations = _safe_metric(
     Gauge,
     "carbonsentry_active_validations",
     "Validations currently being processed",
+    multiprocess_mode="livesum",
 )
 
 manual_review_queue_size = _safe_metric(
     Gauge,
     "carbonsentry_manual_review_queue_size",
     "Pending items in the manual review queue",
+    multiprocess_mode="livemax",
 )
