@@ -3,6 +3,8 @@ import re
 import logging
 from datetime import datetime, date, timedelta
 
+from .units import normalize_co2_unit
+
 logger = logging.getLogger(__name__)
 
 
@@ -114,15 +116,4 @@ class DataValidator:
 
     @staticmethod
     def normalize_unit(unit):
-        if not unit:
-            return 'tonnes'
-
-        u = str(unit).lower().strip()
-
-        if any(k in u for k in ('kg', 'kilogram')):
-            return 'kg'
-        if any(k in u for k in ('ton', 'tonne', 'metric')):
-            return 'tonnes'
-
-        logger.debug("normalize_unit: unrecognised '%s', defaulting to tonnes", unit)
-        return 'tonnes'
+        return normalize_co2_unit(unit)

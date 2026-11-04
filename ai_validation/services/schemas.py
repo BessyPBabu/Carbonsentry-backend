@@ -1,6 +1,8 @@
 from typing import Optional
 from pydantic import BaseModel, Field, field_validator
 
+from .units import normalize_co2_unit
+
 
 class RelevanceOutput(BaseModel):
     is_relevant: bool = Field(description="True if document relates to carbon, emissions, or sustainability")
@@ -37,7 +39,7 @@ class AuthenticityOutput(BaseModel):
 
 class MetadataOutput(BaseModel):
     co2_value: Optional[float] = Field(None, ge=0, le=10_000_000_000)
-    co2_unit: str = Field(default="tonnes")
+    co2_unit: str = Field(default="")
     co2_confidence: float = Field(default=0, ge=0, le=100)
 
     issue_date: Optional[str] = Field(None)
@@ -60,14 +62,7 @@ class MetadataOutput(BaseModel):
     @field_validator("co2_unit")
     @classmethod
     def normalise_unit(cls, v):
-        if not v:
-            return "tonnes"
-        v = v.lower().strip()
-        if "kg" in v or "kilogram" in v:
-            return "kg"
-        if any(k in v for k in ("ton", "tonne", "metric")):
-            return "tonnes"
-        return "tonnes"
+        return normalize_co2_unit(v)
 
     @field_validator("issuing_authority", "certificate_number", "verification_standard")
     @classmethod

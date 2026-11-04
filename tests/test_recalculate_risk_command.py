@@ -1,5 +1,6 @@
 import uuid
 import pytest
+from datetime import date, timedelta
 from decimal import Decimal
 from io import StringIO
 from unittest.mock import patch
@@ -161,3 +162,28 @@ class TestRecalculateRiskCommand:
         seed_inconsistent_profile(other)
 
         assert "processed=2 changed=2 failed=0" in run("--batch-size", "1")
+
+
+@pytest.mark.django_db
+class TestRecalculateRiskTotals:
+
+    def test_dry_run_reports_total_change_per_vendor(self, verified_org, industry, threshold):
+        vendor = seed_vendor(verified_org, industry, "total@vendor.com", "100")
+        run()
+        metadata = ExtractedMetadata.objects.get(document__vendor=vendor)
+        metadata.expiry_date = date.today() - timedelta(days=1)
+        metadata.save()
+
+        output = run("--dry-run")
+
+        assert f"vendor={vendor.id} total 100.00 -> -" in output
+        assert "processed=1 would change=1 failed=0" in output
+        assert VendorRiskProfile.objects.get(vendor=vendor).total_co2_emissions == Decimal("100.00")
+
+    def test_unchanged_vendor_prints_no_vendor_line(self, verified_org, industry, threshold):
+        seed_vendor(verified_org, industry, "same@vendor.com", "100")
+        run()
+        output = run("--dry-run")
+
+        assert "vendor=" not in output
+        assert "processed=1 would change=0 failed=0" in output

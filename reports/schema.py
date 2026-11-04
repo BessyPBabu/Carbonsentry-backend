@@ -1,4 +1,4 @@
-from typing import Dict, FrozenSet, List, Optional, TypedDict
+from typing import Dict, FrozenSet, List, NotRequired, Optional, TypedDict
 
 
 class VendorInfo(TypedDict):
@@ -48,9 +48,26 @@ class EmissionVerification(TypedDict):
     document_details: List[DocumentDetail]
 
 
+class CountedDocument(TypedDict):
+    document_id: str
+    document_type: str
+    status: str
+    issue_date: Optional[str]
+    co2_tonnes: float
+
+
+class EmissionPeriod(TypedDict):
+    as_of: str
+    date_from: Optional[str]
+    date_to: Optional[str]
+
+
 class ScopeEmissions(TypedDict):
     total_co2_tonnes: float
     extracted_from_docs: float
+    counted_documents: NotRequired[List[CountedDocument]]
+    skipped_unknown_unit: NotRequired[int]
+    period: NotRequired[EmissionPeriod]
     unit: str
     emission_band: str
     risk_score: Optional[float]

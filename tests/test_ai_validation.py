@@ -12,6 +12,7 @@ from ai_validation.models import (
     IndustryEmissionThreshold, VendorRiskProfile, ManualReviewQueue,
 )
 from ai_validation.services.validators import DataValidator
+from ai_validation.services.schemas import MetadataOutput
 from ai_validation.services.risk_calculator import RiskCalculator
 from ai_validation.constants import MIN_AUTO_APPROVE_CONFIDENCE
 
@@ -298,12 +299,36 @@ class TestDataValidator:
         assert DataValidator.normalize_unit("metric_tons") == "tonnes"
         assert DataValidator.normalize_unit("tonne") == "tonnes"
 
-    def test_normalize_unit_unknown_defaults_to_tonnes(self):
-        assert DataValidator.normalize_unit("unknown_unit") == "tonnes"
+    def test_normalize_unit_unknown_is_blank(self):
+        assert DataValidator.normalize_unit("unknown_unit") == ""
+        assert DataValidator.normalize_unit("pounds") == ""
 
-    def test_normalize_unit_empty_defaults_to_tonnes(self):
-        assert DataValidator.normalize_unit("") == "tonnes"
-        assert DataValidator.normalize_unit(None) == "tonnes"
+    def test_normalize_unit_empty_is_blank(self):
+        assert DataValidator.normalize_unit("") == ""
+        assert DataValidator.normalize_unit(None) == ""
+
+    @pytest.mark.parametrize("raw", [
+        "t", "ton", "TONS", "tonne", "Tonnes", "tCO2", "tCO₂e", "tCO2-e", "t.CO2e",
+        "metric ton", "Metric Tons", "metric tonnes", "MT", "tonnes CO2e",
+    ])
+    def test_normalize_unit_tonne_variants(self, raw):
+        assert DataValidator.normalize_unit(raw) == "tonnes"
+
+    @pytest.mark.parametrize("raw", [
+        "kg", "KGS", "Kilogram", "kilograms", "kgCO2", "kg CO₂e", "kg.CO2e",
+    ])
+    def test_normalize_unit_kg_variants(self, raw):
+        assert DataValidator.normalize_unit(raw) == "kg"
+
+    def test_schema_unit_matches_validator(self):
+        assert MetadataOutput(co2_unit="Metric Tons").co2_unit == "tonnes"
+        assert MetadataOutput(co2_unit="lbs").co2_unit == ""
+        assert MetadataOutput().co2_unit == ""
+
+    def test_unrecognised_unit_is_logged(self, caplog):
+        with caplog.at_level("WARNING"):
+            DataValidator.normalize_unit("furlongs")
+        assert "furlongs" in caplog.text
 
 
 # ── Constants sanity checks ───────────────────────────────────────────────────
@@ -1072,6 +1097,7 @@ class TestRiskCalculator:
         assert profile.risk_level in ("low", "medium")
 
     def test_high_emissions_returns_high_risk(self, vendor, threshold, document, completed_validation):
+        Document.objects.filter(pk=document.pk).update(status="valid")
         ExtractedMetadata.objects.create(
             document_validation=completed_validation,
             document=document,
@@ -1083,6 +1109,7 @@ class TestRiskCalculator:
         assert profile.risk_level in ("high", "critical")
 
     def test_critical_emissions_returns_critical_risk(self, vendor, threshold, document, completed_validation):
+        Document.objects.filter(pk=document.pk).update(status="valid")
         ExtractedMetadata.objects.create(
             document_validation=completed_validation,
             document=document,
@@ -1094,6 +1121,7 @@ class TestRiskCalculator:
         assert profile.risk_level == "critical"
 
     def test_kg_unit_converted_to_tonnes(self, vendor, threshold, document, completed_validation):
+        Document.objects.filter(pk=document.pk).update(status="valid")
         ExtractedMetadata.objects.create(
             document_validation=completed_validation,
             document=document,
@@ -1130,6 +1158,7 @@ class TestRiskCalculator:
         assert float(profile.risk_score) >= 15
 
     def test_future_expiry_no_extra_penalty(self, vendor, threshold, document, completed_validation):
+        Document.objects.filter(pk=document.pk).update(status="valid")
         ExtractedMetadata.objects.create(
             document_validation=completed_validation,
             document=document,
@@ -1156,6 +1185,7 @@ class TestRiskCalculator:
         assert VendorRiskProfile.objects.filter(vendor=vendor).exists()
 
     def test_exceeds_threshold_flag_set(self, vendor, threshold, document, completed_validation):
+        Document.objects.filter(pk=document.pk).update(status="valid")
         ExtractedMetadata.objects.create(
             document_validation=completed_validation,
             document=document,

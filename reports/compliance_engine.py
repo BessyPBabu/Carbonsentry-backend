@@ -141,8 +141,11 @@ def _emission_band(co2: float, industry: str) -> str:
     return 'critical'
 
 
-def generate_vendor_compliance_report(vendor, organization) -> VendorComplianceReport:
+def generate_vendor_compliance_report(
+    vendor, organization, date_from=None, date_to=None
+) -> VendorComplianceReport:
     from vendors.models import Document
+    from ai_validation.services.emissions import select_emission_documents
     from ai_validation.models import VendorRiskProfile, DocumentValidation
 
     logger.info(
@@ -210,12 +213,16 @@ def generate_vendor_compliance_report(vendor, organization) -> VendorComplianceR
         risk_level = 'unknown'
         exceeds    = False
 
-    # Collect all extracted CO2 values per doc for scope breakdown
-    extracted_values = [
-        d['co2_extracted'] for d in doc_details
-        if d['co2_extracted'] is not None
-    ]
-    extracted_total = sum(extracted_values) if extracted_values else None
+    as_of     = date.today()
+    selection = select_emission_documents(
+        vendor, as_of=as_of, date_from=date_from, date_to=date_to,
+    )
+    extracted_total = float(selection.total_tonnes) if selection.total_tonnes is not None else None
+
+    if date_from is not None or date_to is not None:
+        reported_co2 = extracted_total
+        exceeds      = _first_number(extracted_total) > _get_threshold(industry_name)['high']
+
     total_co2       = _first_number(reported_co2)
     reported_total  = _first_number(reported_co2, extracted_total)
     emission_band   = _emission_band(_first_number(extracted_total, reported_co2), industry_name)
@@ -271,6 +278,22 @@ def generate_vendor_compliance_report(vendor, organization) -> VendorComplianceR
         'scope_emissions': {
             'total_co2_tonnes':    round(reported_total, 2),
             'extracted_from_docs': round(_first_number(extracted_total), 2),
+            'counted_documents': [
+                {
+                    'document_id':   d.document_id,
+                    'document_type': d.document_type,
+                    'status':        d.status,
+                    'issue_date':    str(d.issue_date) if d.issue_date is not None else None,
+                    'co2_tonnes':    float(d.co2_tonnes),
+                }
+                for d in selection.documents
+            ],
+            'skipped_unknown_unit': selection.skipped_unknown_unit,
+            'period': {
+                'as_of':     str(as_of),
+                'date_from': str(date_from) if date_from is not None else None,
+                'date_to':   str(date_to) if date_to is not None else None,
+            },
             'unit':                'tonnes CO2e',
             'emission_band':       emission_band,
             'risk_score':          round(risk_score, 1) if risk_score is not None else None,

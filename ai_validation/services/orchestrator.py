@@ -10,6 +10,7 @@ from .relevance_classifier import RelevanceClassifier
 from .authenticity_analyzer import AuthenticityAnalyzer
 from .metadata_extractor import MetadataExtractor
 from .risk_calculator import RiskCalculator
+from .units import to_tonnes
 from ..models import DocumentValidation, ManualReviewQueue
 from ..constants import MIN_AUTO_APPROVE_CONFIDENCE
 
@@ -207,11 +208,8 @@ class ValidationOrchestrator:
         if metadata and metadata.co2_value is not None:
             try:
                 threshold = self.risk._get_threshold(validation.document.vendor.industry)
-                co2 = (
-                    metadata.co2_value / Decimal('1000')
-                    if metadata.co2_unit == 'kg' else metadata.co2_value
-                )
-                if co2 > threshold.high_threshold:
+                co2 = to_tonnes(metadata.co2_value, metadata.co2_unit)
+                if co2 is not None and co2 > threshold.high_threshold:
                     reasons.append(f"exceeds_emission_threshold:{co2}")
             except Exception:
                 logger.warning(
