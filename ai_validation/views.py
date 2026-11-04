@@ -2,6 +2,7 @@ import logging
 
 from django.conf import settings
 from django.db.models import Avg, F, Q
+from django.http import Http404
 from django.utils import timezone
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
@@ -27,7 +28,7 @@ class DocumentValidationViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [IsAuthenticated]
 
     def get_permissions(self):
-        if self.action == "trigger_validation":
+        if self.action in ("trigger_validation", "audit_logs"):
             return [IsAuthenticated(), IsAdminOrOfficer()]
         return [IsAuthenticated()]
 
@@ -97,6 +98,8 @@ class DocumentValidationViewSet(viewsets.ReadOnlyModelViewSet):
             validation = self.get_object()
             logs = validation.audit_logs.order_by("-created_at")
             return Response(AIAuditLogSerializer(logs, many=True).data)
+        except Http404:
+            raise
         except Exception:
             logger.exception("audit_logs: error for validation %s", pk)
             return Response({"error": "Failed to fetch audit logs"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -205,9 +208,7 @@ class ManualReviewQueueViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
 
     def get_permissions(self):
-        if self.action in ("assign", "resolve", "create", "update", "partial_update", "destroy"):
-            return [IsAuthenticated(), IsAdminOrOfficer()]
-        return [IsAuthenticated()]
+        return [IsAuthenticated(), IsAdminOrOfficer()]
 
     def get_queryset(self):
         try:
