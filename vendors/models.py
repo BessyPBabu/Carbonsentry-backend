@@ -1,6 +1,5 @@
 import uuid
 from django.db import models
-from django.core.validators import MinValueValidator, MaxValueValidator
 from django.utils import timezone
 
 
@@ -199,78 +198,6 @@ class Document(models.Model):
             models.Index(fields=["vendor", "status"]),
             models.Index(fields=["expiry_date"]),
         ]
-
-
-class AIReview(models.Model):
-    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    document = models.ForeignKey(
-        Document,
-        on_delete=models.CASCADE,
-        related_name="ai_reviews",
-    )
-    confidence_score = models.DecimalField(
-        max_digits=5,
-        decimal_places=2,
-        validators=[MinValueValidator(0), MaxValueValidator(100)],
-    )
-    issue_type = models.CharField(max_length=100, blank=True)
-    ai_summary = models.TextField(blank=True)
-    flagged = models.BooleanField(default=False)
-    reviewed_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        db_table = "ai_reviews"
-
-
-class HumanReview(models.Model):
-    DECISION_CHOICES = [
-        ("approved", "Approved"),
-        ("rejected", "Rejected"),
-        ("needs_changes", "Needs Changes"),
-    ]
-    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    ai_review = models.ForeignKey(
-        AIReview,
-        on_delete=models.CASCADE,
-        related_name="human_reviews",
-    )
-    reviewer = models.ForeignKey(
-        "accounts.User",
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-    )
-    decision = models.CharField(max_length=20, choices=DECISION_CHOICES)
-    comment = models.TextField(blank=True)
-    reviewed_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        db_table = "human_reviews"
-
-
-class VendorRiskScore(models.Model):
-    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    vendor = models.ForeignKey(
-        Vendor,
-        on_delete=models.CASCADE,
-        related_name="risk_scores",
-    )
-    overall_score = models.DecimalField(
-        max_digits=5,
-        decimal_places=2,
-        validators=[MinValueValidator(0), MaxValueValidator(100)],
-    )
-    ai_confidence_avg = models.DecimalField(
-        max_digits=5,
-        decimal_places=2,
-        validators=[MinValueValidator(0), MaxValueValidator(100)],
-    )
-    risk_reason = models.TextField(blank=True)
-    calculated_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        db_table = "vendor_risk_scores"
-        ordering = ["-calculated_at"]
 
 
 class EmailCampaign(models.Model):
