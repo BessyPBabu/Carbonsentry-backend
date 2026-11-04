@@ -389,6 +389,31 @@ class TestDocumentValidationViewSet:
         res = officer_client.get("/api/ai-validation/validations/recent/")
         assert res.status_code == 200
 
+    def test_viewer_cannot_read_audit_logs(self, viewer_client, completed_validation):
+        AIAuditLog.objects.create(
+            document_validation=completed_validation,
+            validation_step="readability",
+            prompt_sent="secret prompt",
+            raw_response="raw response",
+            success=True,
+        )
+        res = viewer_client.get(validation_logs_url(completed_validation.id))
+        assert res.status_code == 403
+        assert "secret prompt" not in str(res.content)
+
+    def test_admin_can_read_audit_logs(self, admin_client, completed_validation):
+        assert admin_client.get(validation_logs_url(completed_validation.id)).status_code == 200
+
+    def test_audit_logs_of_other_org_are_not_visible(self, admin_client, org_b_validations):
+        other = DocumentValidation.objects.get(document__vendor__organization=org_b_validations, status="processing")
+        assert admin_client.get(validation_logs_url(other.id)).status_code == 404
+
+    def test_viewer_still_reads_validation_statistics(self, viewer_client, completed_validation):
+        assert viewer_client.get("/api/ai-validation/validations/statistics/").status_code == 200
+
+    def test_viewer_still_reads_dashboard_stats(self, viewer_client, risk_profile):
+        assert viewer_client.get("/api/ai-validation/risk-profiles/dashboard_stats/").status_code == 200
+
     def test_audit_logs_endpoint(self, officer_client, completed_validation):
         AIAuditLog.objects.create(
             document_validation=completed_validation,
@@ -1329,9 +1354,26 @@ class TestManualReviewQueueViewSet:
         res = officer_client.get(REVIEW_URL, {"priority": "medium"})
         assert res.status_code == 200
 
-    def test_viewer_can_list_reviews(self, viewer_client, review_item):
+    def test_viewer_cannot_list_reviews(self, viewer_client, review_item):
         res = viewer_client.get(REVIEW_URL)
+        assert res.status_code == 403
+
+    def test_viewer_cannot_retrieve_review(self, viewer_client, review_item):
+        assert viewer_client.get(f"{REVIEW_URL}{review_item.id}/").status_code == 403
+
+    def test_admin_and_officer_can_retrieve_review(self, admin_client, officer_client, review_item):
+        assert admin_client.get(f"{REVIEW_URL}{review_item.id}/").status_code == 200
+        assert officer_client.get(f"{REVIEW_URL}{review_item.id}/").status_code == 200
+
+    def test_admin_list_excludes_other_org_reviews(self, admin_client, review_item, org_b_validations):
+        res = admin_client.get(REVIEW_URL)
         assert res.status_code == 200
+        results = res.data.get("results", res.data)
+        assert [str(r["id"]) for r in results] == [str(review_item.id)]
+
+    def test_other_org_review_is_not_retrievable(self, admin_client, org_b_validations):
+        other = ManualReviewQueue.objects.get(reason="B only")
+        assert admin_client.get(f"{REVIEW_URL}{other.id}/").status_code == 404
 
     def test_response_includes_validation_data(self, officer_client, review_item):
         res = officer_client.get(REVIEW_URL)
