@@ -1097,6 +1097,7 @@ class TestRiskCalculator:
         assert profile.risk_level in ("low", "medium")
 
     def test_high_emissions_returns_high_risk(self, vendor, threshold, document, completed_validation):
+        Document.objects.filter(pk=document.pk).update(status="valid")
         ExtractedMetadata.objects.create(
             document_validation=completed_validation,
             document=document,
@@ -1108,6 +1109,7 @@ class TestRiskCalculator:
         assert profile.risk_level in ("high", "critical")
 
     def test_critical_emissions_returns_critical_risk(self, vendor, threshold, document, completed_validation):
+        Document.objects.filter(pk=document.pk).update(status="valid")
         ExtractedMetadata.objects.create(
             document_validation=completed_validation,
             document=document,
@@ -1119,6 +1121,7 @@ class TestRiskCalculator:
         assert profile.risk_level == "critical"
 
     def test_kg_unit_converted_to_tonnes(self, vendor, threshold, document, completed_validation):
+        Document.objects.filter(pk=document.pk).update(status="valid")
         ExtractedMetadata.objects.create(
             document_validation=completed_validation,
             document=document,
@@ -1155,6 +1158,7 @@ class TestRiskCalculator:
         assert float(profile.risk_score) >= 15
 
     def test_future_expiry_no_extra_penalty(self, vendor, threshold, document, completed_validation):
+        Document.objects.filter(pk=document.pk).update(status="valid")
         ExtractedMetadata.objects.create(
             document_validation=completed_validation,
             document=document,
@@ -1181,6 +1185,7 @@ class TestRiskCalculator:
         assert VendorRiskProfile.objects.filter(vendor=vendor).exists()
 
     def test_exceeds_threshold_flag_set(self, vendor, threshold, document, completed_validation):
+        Document.objects.filter(pk=document.pk).update(status="valid")
         ExtractedMetadata.objects.create(
             document_validation=completed_validation,
             document=document,
