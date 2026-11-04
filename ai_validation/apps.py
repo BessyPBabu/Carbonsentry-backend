@@ -5,4 +5,5 @@ class AiValidationConfig(AppConfig):
     name = 'ai_validation'
 
     def ready(self):
-        pass
+        from .platform_metrics import register_platform_collector
+        register_platform_collector()

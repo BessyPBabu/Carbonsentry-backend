@@ -61,7 +61,7 @@ class TestMetricsImport:
         from ai_validation import metrics
 
         assert metrics.active_validations._multiprocess_mode == "livesum"
-        assert metrics.manual_review_queue_size._multiprocess_mode == "livemax"
+        assert not hasattr(metrics, "manual_review_queue_size")
 
     def test_safe_metric_returns_existing_collector_on_duplicate(self):
         from prometheus_client import Counter
