@@ -335,5 +335,4 @@ CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
 
 GEMINI_API_KEY =os.getenv('GEMINI_API_KEY')
 
-PROMETHEUS_URL = os.getenv("PROMETHEUS_URL", "http://prometheus:9090")
 GRAFANA_URL = os.getenv("GRAFANA_URL", "https://www.carbonsentry.bessypbabu.online/grafana")
