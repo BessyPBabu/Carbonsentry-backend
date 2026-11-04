@@ -5,6 +5,11 @@ from django.core.validators import MinValueValidator, MaxValueValidator
 from django.utils import timezone
 
 
+def default_model_used():
+    from .services.langchain_client import _PRIMARY_MODEL
+    return _PRIMARY_MODEL
+
+
 class DocumentValidation(models.Model):
     STATUS_CHOICES = [
         ('pending', 'Pending'),
@@ -116,7 +121,7 @@ class AIAuditLog(models.Model):
     raw_response = models.TextField()
     parsed_response = models.JSONField(default=dict, blank=True)
     
-    model_used = models.CharField(max_length=100, default='gemini-1.5-flash')
+    model_used = models.CharField(max_length=100, default=default_model_used)
     success = models.BooleanField(default=True)
     error_message = models.TextField(blank=True)
     
