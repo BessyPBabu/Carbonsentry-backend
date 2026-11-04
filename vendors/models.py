@@ -331,3 +331,20 @@ class EmailDispatch(models.Model):
     class Meta:
         db_table = "email_dispatches"
         unique_together = ("campaign", "vendor")
+
+
+class DocumentExpiryReminder(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    document = models.ForeignKey(
+        Document,
+        on_delete=models.CASCADE,
+        related_name="expiry_reminders",
+    )
+    expiry_date = models.DateField()
+    window_days = models.PositiveIntegerField()
+    recipient_email = models.EmailField()
+    sent_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "document_expiry_reminders"
+        unique_together = ("document", "expiry_date", "window_days")

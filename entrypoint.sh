@@ -24,6 +24,8 @@ if [ "$1" = "web" ]; then
     exec daphne -b 0.0.0.0 -p 8000 carbonsentry.asgi:application
 elif [ "$1" = "celery" ]; then
     exec celery -A carbonsentry worker -l info
+elif [ "$1" = "beat" ]; then
+    exec celery -A carbonsentry beat -l info
 else
     exec "$@"
 fi

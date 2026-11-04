@@ -10,6 +10,8 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.0/ref/settings/
 """
 import os
+
+from celery.schedules import crontab
 import dj_database_url
 import ssl as _ssl
 from pathlib import Path
@@ -318,6 +320,17 @@ CELERY_ACCEPT_CONTENT  = ['json']
 CELERY_TASK_SERIALIZER = 'json'
 CELERY_RESULT_SERIALIZER = 'json'
 CELERY_TIMEZONE = 'UTC'
+CELERY_BEAT_SCHEDULE = {
+    'expire-overdue-documents': {
+        'task': 'vendors.tasks.expire_overdue_documents',
+        'schedule': crontab(hour=0, minute=30),
+    },
+    'send-document-expiry-reminders': {
+        'task': 'vendors.tasks.send_document_expiry_reminders',
+        'schedule': crontab(hour=3, minute=30),
+    },
+}
+DOCUMENT_EXPIRY_REMINDER_DAYS = int(os.getenv('DOCUMENT_EXPIRY_REMINDER_DAYS', 30))
 CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
 
 GEMINI_API_KEY =os.getenv('GEMINI_API_KEY')

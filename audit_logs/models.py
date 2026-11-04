@@ -23,6 +23,8 @@ class AuditLog(models.Model):
         ('email_sent',                  'Email Sent'),
         ('bulk_upload_completed',       'Bulk Upload Completed'),
         ('chat_invite_sent',            'Chat Invite Sent'),
+        ('document_expired',            'Document Expired'),
+        ('expiry_reminder_sent',        'Expiry Reminder Sent'),
     ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
