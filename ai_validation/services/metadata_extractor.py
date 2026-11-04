@@ -150,7 +150,7 @@ class MetadataExtractor:
                 defaults={
                     "document": validation.document,
                     "co2_value": data.get("co2_value"),
-                    "co2_unit": data.get("co2_unit", "tonnes"),
+                    "co2_unit": data.get("co2_unit", ""),
                     "co2_extraction_confidence": data.get("co2_confidence"),
                     "issue_date": data.get("issue_date"),
                     "issue_date_confidence": data.get("issue_date_confidence"),
