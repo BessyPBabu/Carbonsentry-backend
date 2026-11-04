@@ -6,6 +6,7 @@ from django.db import transaction
 
 from ..models import IndustryEmissionThreshold, VendorRiskProfile
 from ..constants import DEFAULT_THRESHOLDS
+from .emissions import select_emission_documents
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +34,6 @@ class RiskCalculator:
         validated_docs = completed.count()
         flagged_docs = completed.filter(validation__requires_manual_review=True).count()
 
-        total_emissions = Decimal('0')
         confidences = []
         earliest_expiry = None
 
@@ -45,13 +45,12 @@ class RiskCalculator:
 
             if hasattr(v, 'metadata') and v.metadata:
                 meta = v.metadata
-                if meta.co2_value:
-                    val = meta.co2_value / Decimal('1000') if meta.co2_unit == 'kg' else meta.co2_value
-                    total_emissions += val
-
                 if meta.expiry_date:
                     if earliest_expiry is None or meta.expiry_date < earliest_expiry:
                         earliest_expiry = meta.expiry_date
+
+        selection = select_emission_documents(vendor)
+        total_emissions = selection.total_tonnes if selection.total_tonnes is not None else Decimal('0')
 
         try:
             threshold = self._get_threshold(vendor.industry)
