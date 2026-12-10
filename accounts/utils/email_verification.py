@@ -65,7 +65,7 @@ Your CarbonSentry account has been created by your organization administrator.
 
 Account Details:
 Email: {user.email}
-Role: {user.get_role_display()}
+Role: {user.get_intended_role_display() or user.get_role_display()}
 
 To activate your account, please set your password by clicking the link below:
 {reset_link}
@@ -124,6 +124,23 @@ CarbonSentry Team
         return True
     except Exception:
         logger.exception("password_reset_email_failed")
+        return False
+
+
+def send_forgot_password_email(user, reset_token, uid):
+    reset_link = f"{settings.FRONTEND_URL}/reset-password/{uid}/{reset_token}"
+
+    try:
+        send_mail(
+            subject="CarbonSentry - Password Reset Request",
+            message=f"Hello {user.full_name},\n\nReset your password here:\n{reset_link}\n\nExpires in 24 hours.",
+            from_email=settings.DEFAULT_FROM_EMAIL,
+            recipient_list=[user.email],
+            fail_silently=False,
+        )
+        return True
+    except Exception:
+        logger.exception("forgot_password_email_failed")
         return False
 
 

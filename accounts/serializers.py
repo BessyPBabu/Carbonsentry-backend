@@ -1,27 +1,24 @@
 import logging
 from django.db import transaction
 from django.utils import timezone
-from django.contrib.auth.hashers import make_password
-from django.contrib.auth.tokens import PasswordResetTokenGenerator
 from django.utils.http import urlsafe_base64_decode
 from django.utils.encoding import force_str
 from rest_framework import serializers
 
 from .models import Organization, User
 from .utils.passwords import validate_strong_password, check_password_policy
-from .utils.tokens import blacklist_user_tokens
+from .utils.tokens import account_token_generator, blacklist_user_tokens, placeholder_password_hash
 from .utils.validators import (
     validate_organization_name,
     validate_full_name,
     validate_industry,
     validate_country,
 )
-from .utils.email_verification import (
-    generate_verification_token,
-    hash_token,
-    send_organization_verification_email,
-    send_user_welcome_email,
-    send_account_exists_email,
+from .tasks import (
+    enqueue,
+    queue_invite,
+    send_account_exists_email_task,
+    send_verification_email_task,
 )
 
 logger = logging.getLogger("accounts.serializers")
@@ -62,42 +59,35 @@ class OrganizationRegisterSerializer(serializers.ModelSerializer):
         admin_email = validated_data.pop("admin_email")
         password    = validated_data.pop("password")
 
-        # An existing account must not be revealed: create nothing, notify its owner.
-        if User.objects.filter(email=admin_email).exists():
-            make_password(password)  # keep response time close to a real registration
-            organization = Organization(primary_email=admin_email, **validated_data)
-            organization.is_existing_account = True
-            organization.email_sent = send_account_exists_email(admin_email)
-            return organization
+        existing = User.objects.filter(email=admin_email).exists()
 
         try:
             with transaction.atomic():
-                token        = generate_verification_token()
-                hashed_token = hash_token(token)
+                # An existing account must not be revealed: the name is reserved
+                # either way, by a placeholder organization with no users.
                 organization = Organization.objects.create(
                     primary_email=admin_email,
                     is_verified=False,
-                    email_verification_token=hashed_token,
-                    email_verification_sent_at=timezone.now(),
+                    reserved_password=placeholder_password_hash(admin_email, password) if existing else "",
                     **validated_data,
                 )
-                User.objects.create_user(
-                    email=admin_email,
-                    password=password,
-                    role=User.Role.ADMIN,
-                    organization=organization,
-                    is_active=False,
-                )
+                if not existing:
+                    User.objects.create_user(
+                        email=admin_email,
+                        password=password,
+                        role=User.Role.ADMIN,
+                        organization=organization,
+                        is_active=False,
+                    )
         except Exception as exc:
-            logger.exception("organization_registration_failed | admin_email=%s reason=%s", admin_email, str(exc))
+            logger.exception("organization_registration_failed | reason=%s", str(exc))
             raise serializers.ValidationError("Organization registration failed")
 
-        organization.is_existing_account = False
-        organization.email_sent = send_organization_verification_email(organization, token)
-        logger.info(
-            "organization_registered | org_id=%s admin_email=%s email_sent=%s",
-            organization.id, admin_email, organization.email_sent,
-        )
+        if existing:
+            enqueue(send_account_exists_email_task, admin_email)
+        else:
+            enqueue(send_verification_email_task, str(organization.id))
+        logger.info("organization_registered | org_id=%s", organization.id)
         return organization
 
 
@@ -128,7 +118,10 @@ class UserListSerializer(serializers.ModelSerializer):
 
     class Meta:
         model  = User
-        fields = ["id", "full_name", "email", "role", "status", "created_at", "last_login"]
+        fields = [
+            "id", "full_name", "email", "role", "intended_role", "email_status",
+            "status", "created_at", "last_login",
+        ]
 
     def get_status(self, obj):
         return "active" if obj.is_active else "inactive"
@@ -139,7 +132,8 @@ class AddUserSerializer(serializers.ModelSerializer):
 
     class Meta:
         model  = User
-        fields = ["full_name", "email", "role", "password"]
+        fields = ["full_name", "email", "role", "password", "intended_role", "email_status"]
+        read_only_fields = ["intended_role", "email_status"]
 
     def validate_full_name(self, value):
         return validate_full_name(value)
@@ -161,45 +155,31 @@ class AddUserSerializer(serializers.ModelSerializer):
             check_password_policy(data["password"], candidate, "password")
         return data
 
-    def to_representation(self, instance):
-        data = super().to_representation(instance)
-        # Present only when an invite email was attempted
-        if hasattr(instance, "invite_email_sent"):
-            data["email_sent"] = instance.invite_email_sent
-        return data
-
     def create(self, validated_data):
-        from django.utils.http import urlsafe_base64_encode
-        from django.utils.encoding import force_bytes
         from audit_logs.services import log_action
 
         request      = self.context["request"]
         organization = request.user.organization
         password     = validated_data.pop("password", None)
-        email_sent   = False
 
         try:
             user = User.objects.create_user(
                 organization=organization,
                 password=password,
-                must_change_password=not bool(password),
+                must_change_password=True,
                 email=validated_data.pop("email"),
                 full_name=validated_data.get("full_name", ""),
-                role=validated_data.get("role"),
-                is_active=bool(password),
+                role=User.Role.PENDING,
+                intended_role=validated_data.get("role"),
+                is_active=True,
             )
 
-            if not password:
-                tg    = PasswordResetTokenGenerator()
-                token = tg.make_token(user)
-                uid   = urlsafe_base64_encode(force_bytes(user.id))
-                email_sent = send_user_welcome_email(user, token, uid)
-                user.invite_email_sent = email_sent
+            queue_invite(user)
+            user.refresh_from_db(fields=["email_status"])
 
-            # FIXED: 5 placeholders now match 5 arguments (email_sent was missing before)
             logger.info(
-                "user_created | user_id=%s role=%s org_id=%s by=%s email_sent=%s",
-                user.id, user.role, organization.id, request.user.email, email_sent,
+                "user_created | user_id=%s intended_role=%s org_id=%s by=%s email_status=%s",
+                user.id, user.intended_role, organization.id, request.user.email, user.email_status,
             )
 
             # Audit trail entry
@@ -212,8 +192,8 @@ class AddUserSerializer(serializers.ModelSerializer):
                 request=request,
                 details={
                     'new_user_email': user.email,
-                    'new_user_role':  user.role,
-                    'email_sent':     email_sent,
+                    'new_user_role':  user.intended_role,
+                    'email_status':   user.email_status,
                     'created_by':     request.user.email,
                 },
             )
@@ -233,8 +213,11 @@ class EditUserSerializer(serializers.ModelSerializer):
 
     class Meta:
         model        = User
-        fields       = ["full_name", "email", "role", "is_active", "password"]
-        read_only_fields = ["email"]
+        fields       = [
+            "full_name", "email", "role", "is_active", "password",
+            "intended_role", "email_status",
+        ]
+        read_only_fields = ["email", "intended_role", "email_status"]
 
     def validate_full_name(self, value):
         return validate_full_name(value)
@@ -244,11 +227,11 @@ class EditUserSerializer(serializers.ModelSerializer):
         return bool(self.instance and request and self.instance.pk == request.user.pk)
 
     def validate_role(self, value):
-        if self._is_own_account():
-            # Resending the current role is fine (the edit form always sends it)
-            if value != self.instance.role:
-                raise serializers.ValidationError("You cannot change your own role")
+        # Resending the current role is fine (the edit form always sends it)
+        if self.instance and value == self.instance.role:
             return value
+        if self._is_own_account():
+            raise serializers.ValidationError("You cannot change your own role")
         if value not in [User.Role.OFFICER, User.Role.VIEWER]:
             raise serializers.ValidationError(
                 "Only 'officer' or 'viewer' roles can be assigned here"
@@ -276,21 +259,35 @@ class EditUserSerializer(serializers.ModelSerializer):
         changed_fields = list(validated_data.keys())
 
         try:
+            update_fields = {"updated_at"}
+            pending = instance.role == User.Role.PENDING
+
+            # A pending user's role changes only through confirm_role()
+            if pending and "role" in validated_data:
+                role = validated_data.pop("role")
+                if role != User.Role.PENDING:
+                    instance.intended_role = role
+                    update_fields.add("intended_role")
+
             if password:
                 instance.set_password(password)
-                instance.must_change_password = False
+                instance.must_change_password = pending
                 changed_fields.append("password")
+                update_fields.update({"password", "must_change_password"})
 
-            if 'is_active' in validated_data:
-                instance.is_active = validated_data.pop('is_active')
+            disabling = instance.is_active and validated_data.get("is_active") is False
+            if disabling:
+                instance.disabled_at = timezone.now()
+                update_fields.add("disabled_at")
 
             for attr, val in validated_data.items():
                 setattr(instance, attr, val)
+                update_fields.add(attr)
 
-            instance.save()
-
-            if password:
-                blacklist_user_tokens(instance)
+            with transaction.atomic():
+                instance.save(update_fields=list(update_fields))
+                if password or disabling:
+                    blacklist_user_tokens(instance)
 
             logger.info(
                 "user_updated | user_id=%s updated_by=%s fields=%s",
@@ -347,22 +344,17 @@ class ResetPasswordSerializer(serializers.Serializer):
                 str(data.get("uid", ""))[:20], str(exc),
             )
             raise serializers.ValidationError("Invalid reset link")
-        if not PasswordResetTokenGenerator().check_token(self.user, data["token"]):
+        if not self.user.is_active or not account_token_generator.check_token(self.user, data["token"]):
             logger.warning("password_reset.invalid_token | user_id=%s", self.user.id)
             raise serializers.ValidationError("Invalid or expired token")
         check_password_policy(data["password"], self.user, "password")
         return data
 
     def save(self):
-        # Only a pending invitee is activated; a deactivated user stays deactivated
-        pending_invitee = not self.user.has_usable_password()
         self.user.set_password(self.validated_data["password"])
         self.user.must_change_password = False
-        update_fields = ["password", "must_change_password", "updated_at"]
-        if pending_invitee:
-            self.user.is_active = True
-            update_fields.append("is_active")
-        self.user.save(update_fields=update_fields)
+        self.user.confirm_role()
+        self.user.save(update_fields=["password", "must_change_password", "role", "updated_at"])
         blacklist_user_tokens(self.user)
         logger.info("password_reset | user_id=%s", self.user.id)
 
@@ -389,5 +381,6 @@ class ForceChangePasswordSerializer(serializers.Serializer):
         user.set_password(self.validated_data["new_password"])
         user.must_change_password = False
         user.is_active = True
-        user.save()
+        user.confirm_role()
+        user.save(update_fields=["password", "must_change_password", "is_active", "role", "updated_at"])
         logger.info("password_changed | user_id=%s", user.id)

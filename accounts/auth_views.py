@@ -1,9 +1,5 @@
 import logging
 from django.conf import settings
-from django.core.mail import send_mail
-from django.contrib.auth.tokens import PasswordResetTokenGenerator
-from django.utils.http import urlsafe_base64_encode
-from django.utils.encoding import force_bytes
 from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
 from rest_framework.views import APIView
 from rest_framework.permissions import AllowAny, IsAuthenticated
@@ -14,6 +10,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework.exceptions import APIException
 
 from .models import User
+from .tasks import enqueue, send_forgot_password_task
 from .utils.tokens import blacklist_user_tokens
 from .auth_serializers import EmailTokenObtainPairSerializer
 from .serializers import (
@@ -114,29 +111,8 @@ class ForgotPasswordView(APIView):
     def post(self, request):
         serializer = ForgotPasswordSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        email = serializer.validated_data["email"]
-
-        try:
-            user = User.objects.get(email=email, is_active=True)
-
-            token_generator = PasswordResetTokenGenerator()
-            token           = token_generator.make_token(user)
-            uid             = urlsafe_base64_encode(force_bytes(user.id))
-            reset_link      = f"{settings.FRONTEND_URL}/reset-password/{uid}/{token}"
-
-            send_mail(
-                subject="CarbonSentry - Password Reset Request",
-                message=f"Hello {user.full_name},\n\nReset your password here:\n{reset_link}\n\nExpires in 24 hours.",
-                from_email=settings.DEFAULT_FROM_EMAIL,
-                recipient_list=[user.email],
-                fail_silently=False,
-            )
-
-            logger.info("password_reset_email_sent | email=%s", email)
-        except User.DoesNotExist:
-            pass
-        except Exception as exc:
-            logger.exception("password_reset_email_failed | email=%s error=%s", email, str(exc))
+        # The lookup and token happen in the task: identical work for every email
+        enqueue(send_forgot_password_task, serializer.validated_data["email"])
 
         # Same response in every case so accounts cannot be enumerated
         return Response({"message": "If an account exists with this email, you will receive a reset link"})

@@ -23,7 +23,7 @@ class PasswordChangeEnforcingJWTAuthentication(JWTAuthentication):
 
     def authenticate(self, request):
         result = super().authenticate(request)
-        if result is None or not result[0].must_change_password:
+        if result is None or not result[0].is_access_restricted:
             return result
 
         path = request.path_info

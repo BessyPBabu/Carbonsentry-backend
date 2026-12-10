@@ -18,6 +18,7 @@ from .views import (
     AddUserView,
     EditUserView,
     ResetUserPasswordView,
+    ResendInviteView,
 )
 
 urlpatterns = [
@@ -39,4 +40,5 @@ urlpatterns = [
     path("users/add/", AddUserView.as_view(), name="user-add"),
     path("users/<uuid:id>/", EditUserView.as_view(), name="user-detail"),
     path("users/<uuid:user_id>/reset-password/", ResetUserPasswordView.as_view(), name="user-reset-password"),
+    path("users/<uuid:user_id>/resend-invite/", ResendInviteView.as_view(), name="user-resend-invite"),
 ]
