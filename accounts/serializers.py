@@ -1,12 +1,15 @@
 import logging
 from django.db import transaction
+from django.utils import timezone
+from django.contrib.auth.hashers import make_password
 from django.contrib.auth.tokens import PasswordResetTokenGenerator
 from django.utils.http import urlsafe_base64_decode
 from django.utils.encoding import force_str
 from rest_framework import serializers
 
 from .models import Organization, User
-from .utils.passwords import validate_strong_password
+from .utils.passwords import validate_strong_password, check_password_policy
+from .utils.tokens import blacklist_user_tokens
 from .utils.validators import (
     validate_organization_name,
     validate_full_name,
@@ -18,6 +21,7 @@ from .utils.email_verification import (
     hash_token,
     send_organization_verification_email,
     send_user_welcome_email,
+    send_account_exists_email,
 )
 
 logger = logging.getLogger("accounts.serializers")
@@ -44,44 +48,57 @@ class OrganizationRegisterSerializer(serializers.ModelSerializer):
         return validate_country(value)
 
     def validate_admin_email(self, value):
-        value = value.lower().strip()
-        if User.objects.filter(email=value).exists():
-            raise serializers.ValidationError("This email is already registered")
-        return value
+        return value.lower().strip()
 
     def validate_password(self, value):
         validate_strong_password(value)
         return value
 
-    @transaction.atomic
+    def validate(self, data):
+        check_password_policy(data["password"], User(email=data["admin_email"]), "password")
+        return data
+
     def create(self, validated_data):
         admin_email = validated_data.pop("admin_email")
         password    = validated_data.pop("password")
-        try:
-            token        = generate_verification_token()
-            hashed_token = hash_token(token)
-            organization = Organization.objects.create(
-                primary_email=admin_email,
-                is_verified=False,
-                email_verification_token=hashed_token,
-                **validated_data,
-            )
-            User.objects.create_user(
-                email=admin_email,
-                password=password,
-                role=User.Role.ADMIN,
-                organization=organization,
-                is_active=False,
-            )
-            send_organization_verification_email(organization, token)
-            logger.info(
-                "organization_registered | org_id=%s admin_email=%s",
-                organization.id, admin_email,
-            )
+
+        # An existing account must not be revealed: create nothing, notify its owner.
+        if User.objects.filter(email=admin_email).exists():
+            make_password(password)  # keep response time close to a real registration
+            organization = Organization(primary_email=admin_email, **validated_data)
+            organization.is_existing_account = True
+            organization.email_sent = send_account_exists_email(admin_email)
             return organization
+
+        try:
+            with transaction.atomic():
+                token        = generate_verification_token()
+                hashed_token = hash_token(token)
+                organization = Organization.objects.create(
+                    primary_email=admin_email,
+                    is_verified=False,
+                    email_verification_token=hashed_token,
+                    email_verification_sent_at=timezone.now(),
+                    **validated_data,
+                )
+                User.objects.create_user(
+                    email=admin_email,
+                    password=password,
+                    role=User.Role.ADMIN,
+                    organization=organization,
+                    is_active=False,
+                )
         except Exception as exc:
             logger.exception("organization_registration_failed | admin_email=%s reason=%s", admin_email, str(exc))
             raise serializers.ValidationError("Organization registration failed")
+
+        organization.is_existing_account = False
+        organization.email_sent = send_organization_verification_email(organization, token)
+        logger.info(
+            "organization_registered | org_id=%s admin_email=%s email_sent=%s",
+            organization.id, admin_email, organization.email_sent,
+        )
+        return organization
 
 
 class OrganizationUpdateSerializer(serializers.ModelSerializer):
@@ -138,6 +155,19 @@ class AddUserSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Email already exists")
         return value
 
+    def validate(self, data):
+        if data.get("password"):
+            candidate = User(email=data.get("email", ""), full_name=data.get("full_name", ""))
+            check_password_policy(data["password"], candidate, "password")
+        return data
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        # Present only when an invite email was attempted
+        if hasattr(instance, "invite_email_sent"):
+            data["email_sent"] = instance.invite_email_sent
+        return data
+
     def create(self, validated_data):
         from django.utils.http import urlsafe_base64_encode
         from django.utils.encoding import force_bytes
@@ -156,15 +186,15 @@ class AddUserSerializer(serializers.ModelSerializer):
                 email=validated_data.pop("email"),
                 full_name=validated_data.get("full_name", ""),
                 role=validated_data.get("role"),
-                is_active=False,
+                is_active=bool(password),
             )
 
             if not password:
                 tg    = PasswordResetTokenGenerator()
                 token = tg.make_token(user)
                 uid   = urlsafe_base64_encode(force_bytes(user.id))
-                send_user_welcome_email(user, token, uid)
-                email_sent = True
+                email_sent = send_user_welcome_email(user, token, uid)
+                user.invite_email_sent = email_sent
 
             # FIXED: 5 placeholders now match 5 arguments (email_sent was missing before)
             logger.info(
@@ -209,12 +239,35 @@ class EditUserSerializer(serializers.ModelSerializer):
     def validate_full_name(self, value):
         return validate_full_name(value)
 
+    def _is_own_account(self):
+        request = self.context.get("request")
+        return bool(self.instance and request and self.instance.pk == request.user.pk)
+
     def validate_role(self, value):
+        if self._is_own_account():
+            # Resending the current role is fine (the edit form always sends it)
+            if value != self.instance.role:
+                raise serializers.ValidationError("You cannot change your own role")
+            return value
         if value not in [User.Role.OFFICER, User.Role.VIEWER]:
             raise serializers.ValidationError(
                 "Only 'officer' or 'viewer' roles can be assigned here"
             )
         return value
+
+    def validate_is_active(self, value):
+        if not value and self._is_own_account():
+            raise serializers.ValidationError("You cannot deactivate your own account")
+        return value
+
+    def validate(self, data):
+        if data.get("password"):
+            candidate = User(
+                email=self.instance.email,
+                full_name=data.get("full_name", self.instance.full_name),
+            )
+            check_password_policy(data["password"], candidate, "password")
+        return data
 
     def update(self, instance, validated_data):
         from audit_logs.services import log_action
@@ -224,7 +277,6 @@ class EditUserSerializer(serializers.ModelSerializer):
 
         try:
             if password:
-                validate_strong_password(password)
                 instance.set_password(password)
                 instance.must_change_password = False
                 changed_fields.append("password")
@@ -236,6 +288,9 @@ class EditUserSerializer(serializers.ModelSerializer):
                 setattr(instance, attr, val)
 
             instance.save()
+
+            if password:
+                blacklist_user_tokens(instance)
 
             logger.info(
                 "user_updated | user_id=%s updated_by=%s fields=%s",
@@ -257,6 +312,13 @@ class EditUserSerializer(serializers.ModelSerializer):
         except Exception as exc:
             logger.exception("user_update_failed | user_id=%s reason=%s", instance.id, str(exc))
             raise serializers.ValidationError("User update failed")
+
+
+class ResendVerificationSerializer(serializers.Serializer):
+    email = serializers.EmailField()
+
+    def validate_email(self, value):
+        return value.lower().strip()
 
 
 class ForgotPasswordSerializer(serializers.Serializer):
@@ -288,13 +350,20 @@ class ResetPasswordSerializer(serializers.Serializer):
         if not PasswordResetTokenGenerator().check_token(self.user, data["token"]):
             logger.warning("password_reset.invalid_token | user_id=%s", self.user.id)
             raise serializers.ValidationError("Invalid or expired token")
+        check_password_policy(data["password"], self.user, "password")
         return data
 
     def save(self):
+        # Only a pending invitee is activated; a deactivated user stays deactivated
+        pending_invitee = not self.user.has_usable_password()
         self.user.set_password(self.validated_data["password"])
         self.user.must_change_password = False
-        self.user.is_active = True
-        self.user.save()
+        update_fields = ["password", "must_change_password", "updated_at"]
+        if pending_invitee:
+            self.user.is_active = True
+            update_fields.append("is_active")
+        self.user.save(update_fields=update_fields)
+        blacklist_user_tokens(self.user)
         logger.info("password_reset | user_id=%s", self.user.id)
 
 
@@ -312,6 +381,7 @@ class ForceChangePasswordSerializer(serializers.Serializer):
             raise serializers.ValidationError({"current_password": "Current password is incorrect"})
         if data["current_password"] == data["new_password"]:
             raise serializers.ValidationError({"new_password": "New password must be different"})
+        check_password_policy(data["new_password"], user, "new_password")
         return data
 
     def save(self):

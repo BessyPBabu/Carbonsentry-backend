@@ -165,6 +165,9 @@ AUTH_PASSWORD_VALIDATORS = [
 ]
 
 
+PASSWORD_RESET_TIMEOUT = 60 * 60 * 24  # 24 hours, as the emails state
+
+
 # Internationalization
 # https://docs.djangoproject.com/en/6.0/topics/i18n/
 
@@ -188,7 +191,7 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
-        'rest_framework_simplejwt.authentication.JWTAuthentication',
+        'accounts.authentication.PasswordChangeEnforcingJWTAuthentication',
     ),
     'DEFAULT_PERMISSION_CLASSES': (
         "accounts.permissions.password_enforcement.EnforcePasswordChange",
@@ -200,6 +203,7 @@ REST_FRAMEWORK = {
         'login': '5/min',
         'password_reset': '5/min',
         'register': '10/hour',
+        'resend_verification': '5/min',
         'otp_verify': '20/min',
         'token_validate': '30/min',
     },
