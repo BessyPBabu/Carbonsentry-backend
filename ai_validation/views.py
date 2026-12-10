@@ -1,4 +1,5 @@
 import logging
+from datetime import date
 
 from django.conf import settings
 from django.db import transaction
@@ -11,7 +12,7 @@ from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from accounts.permissions import IsAdmin, IsAdminOrOfficer, IsOfficer, IsViewerReadOnly
+from accounts.permissions import IsAdmin, IsOfficer, IsViewerReadOnly
 from .models import DocumentValidation, VendorRiskProfile, ManualReviewQueue, AIAuditLog, IndustryEmissionThreshold
 from .serializers import (
     DocumentValidationSerializer,
@@ -244,12 +245,10 @@ class VendorRiskProfileViewSet(viewsets.ReadOnlyModelViewSet):
 
 class ManualReviewQueueViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = ManualReviewQueueSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsOfficer]
 
     def get_permissions(self):
-        if self.action in ("assign", "resolve"):
-            return [IsAuthenticated(), IsOfficer()]
-        return [IsAuthenticated(), IsAdminOrOfficer()]
+        return [IsAuthenticated(), IsOfficer()]
 
     def get_queryset(self):
         try:
@@ -338,7 +337,8 @@ class ManualReviewQueueViewSet(viewsets.ReadOnlyModelViewSet):
 
                 doc = review.document_validation.document
                 if decision == "approved":
-                    doc.status = "valid"
+                    expired = doc.expiry_date and doc.expiry_date < date.today()
+                    doc.status = "expired" if expired else "valid"
                 elif decision == "rejected":
                     doc.status = "invalid"
                 doc.save(update_fields=["status"])
@@ -391,7 +391,9 @@ class AIMonitoringView(APIView):
             completed = qs.filter(status="completed")
             settled = completed.exclude(invalid_q)
             review = settled.filter(requires_manual_review=True).exclude(document__status="valid")
-            valid = settled.filter(Q(requires_manual_review=False) | Q(document__status="valid"))
+            valid = settled.filter(
+                Q(requires_manual_review=False) | Q(document__status="valid")
+            ).exclude(document__status="expired")
             avg_conf = (
                 qs.filter(overall_confidence__isnull=False)
                 .aggregate(avg=Avg("overall_confidence"))["avg"]

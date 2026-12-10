@@ -135,6 +135,13 @@ class LangChainClient:
             try:
                 result = _timed_invoke(structured, message, timeout_seconds)
                 elapsed = round(time.monotonic() - t0, 2)
+                if result is None:
+                    last_err = "empty_structured_output"
+                    gemini_call_counter.labels(step=step, success="false").inc()
+                    logger.warning(
+                        "langchain_client: no structured output model=%s step=%s", model_name, step
+                    )
+                    continue
                 gemini_call_counter.labels(step=step, success="true").inc()
                 logger.info(
                     "langchain_client: ok model=%s step=%s attempt=%d elapsed=%.2fs",

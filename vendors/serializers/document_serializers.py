@@ -54,7 +54,7 @@ class DocumentListSerializer(serializers.ModelSerializer):
                 meta = validation.metadata
                 result['metadata'] = {
                     'co2_value':                 float(meta.co2_value) if meta.co2_value else None,
-                    'co2_unit':                  meta.co2_unit or 'tonnes',
+                    'co2_unit':                  meta.co2_unit or '',
                     'co2_extraction_confidence': float(meta.co2_extraction_confidence) if meta.co2_extraction_confidence else None,
                     'expiry_date':               meta.expiry_date.isoformat() if meta.expiry_date else None,
                     'issuing_authority':         meta.issuing_authority or '',

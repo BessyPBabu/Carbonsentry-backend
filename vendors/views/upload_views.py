@@ -25,7 +25,7 @@ logger = logging.getLogger("vendors.public_upload")
 
 # Checked in order against the validation's reason codes; the codes are never shown
 _REJECTION_MESSAGES = (
-    (("not a carbon compliance", "irrelevant_document"),
+    (("not a carbon compliance", "irrelevant_document", "document_type_mismatch"),
      "The file does not appear to be the requested compliance document."),
     (("document_expired",), "The document has expired. Please upload a current one."),
     (("failed_at:input_gate", "failed_at:preprocessing", "timed_out"),
