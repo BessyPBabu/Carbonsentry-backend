@@ -85,9 +85,10 @@ def invitee(verified_org):
     return User.objects.create_user(
         email="invitee@testcorp.com",
         password=None,
-        role=User.Role.OFFICER,
+        role=User.Role.PENDING,
+        intended_role=User.Role.OFFICER,
         organization=verified_org,
-        is_active=False,
+        is_active=True,
         must_change_password=True,
     )
 
@@ -104,21 +105,22 @@ class TestAdminPasswordReset:
         assert res.status_code == 200
         assert officer_user.is_active is True
 
-    def test_admin_reset_pending_invitee_activates_user(self, admin_client, invitee):
+    def test_admin_reset_pending_invitee_stays_pending(self, admin_client, invitee):
         res = admin_client.post(admin_reset_url(invitee))
 
         invitee.refresh_from_db()
         assert res.status_code == 200
-        assert invitee.is_active is True
+        assert (invitee.role, invitee.is_active) == (User.Role.PENDING, True)
 
-    def test_admin_reset_email_failure_returns_502_and_keeps_password(
+    def test_admin_reset_email_failure_is_reported_and_keeps_password(
         self, admin_client, officer_user
     ):
         with patch(SEND_MAIL, side_effect=OSError("smtp down")):
             res = admin_client.post(admin_reset_url(officer_user))
 
         officer_user.refresh_from_db()
-        assert res.status_code == 502
+        assert res.status_code == 200
+        assert res.data["email_status"] == "failed"
         assert officer_user.check_password("Officer@1234")
         assert officer_user.must_change_password is False
 
@@ -128,12 +130,12 @@ class TestAdminPasswordReset:
 @pytest.mark.django_db
 class TestRegistration:
 
-    def test_register_smtp_failure_returns_email_sent_false(self, anon_client):
+    def test_register_smtp_failure_still_returns_201(self, anon_client):
         with patch(SEND_MAIL, side_effect=OSError("smtp down")):
             res = anon_client.post(REGISTER_URL, REGISTER_PAYLOAD)
 
         assert res.status_code == 201
-        assert res.data["email_sent"] is False
+        assert "email_sent" not in res.data
 
     def test_register_duplicate_email_is_indistinguishable_from_new(
         self, anon_client, admin_user
@@ -147,7 +149,7 @@ class TestRegistration:
 
         assert duplicate.status_code == fresh.status_code == 201
         assert {**duplicate.data, "email": None} == {**fresh.data, "email": None}
-        assert not Organization.objects.filter(name="Another Org").exists()
+        assert not Organization.objects.get(name="Another Org").users.exists()
 
 
 # ── 4: resend verification ────────────────────────────────────────────────────
@@ -288,7 +290,7 @@ class TestForgotAndReset:
     def test_forgot_password_send_failure_returns_same_response(
         self, anon_client, officer_user
     ):
-        with patch("accounts.auth_views.send_mail", side_effect=OSError("smtp down")):
+        with patch(SEND_MAIL, side_effect=OSError("smtp down")):
             res = anon_client.post(FORGOT_URL, {"email": officer_user.email})
 
         assert res.status_code == 200
@@ -300,7 +302,7 @@ class TestForgotAndReset:
         res = anon_client.post(RESET_URL, reset_payload(inactive_user))
 
         inactive_user.refresh_from_db()
-        assert res.status_code == 200
+        assert res.status_code == 400
         assert inactive_user.is_active is False
 
     @pytest.mark.parametrize("age_hours, expected", [(23, 200), (25, 400)])
@@ -328,12 +330,12 @@ class TestAddUser:
         assert res.status_code == 201
         assert User.objects.get(email="new@testcorp.com").is_active is True
 
-    def test_add_user_invite_failure_returns_email_sent_false(self, admin_client):
+    def test_add_user_invite_failure_returns_email_status_failed(self, admin_client):
         with patch(SEND_MAIL, side_effect=OSError("smtp down")):
             res = admin_client.post(ADD_URL, self.PAYLOAD)
 
         assert res.status_code == 201
-        assert res.data["email_sent"] is False
+        assert res.data["email_status"] == "failed"
 
 
 # ── 10: must-change-password enforcement ──────────────────────────────────────

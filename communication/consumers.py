@@ -16,6 +16,7 @@ class ChatConsumer(AsyncWebsocketConsumer):
         self.authenticated_user = None
         self.vendor_sender_name = None
         self.sender_type = None
+        self.revoked = False
 
         from urllib.parse import parse_qs
         query_string = self.scope.get('query_string', b'').decode()
@@ -86,6 +87,9 @@ class ChatConsumer(AsyncWebsocketConsumer):
         )
 
     async def receive(self, text_data):
+        if await self._close_if_disabled():
+            return
+
         try:
             data = json.loads(text_data)
         except json.JSONDecodeError:
@@ -139,6 +143,9 @@ class ChatConsumer(AsyncWebsocketConsumer):
         if event.get('internal') and self.sender_type == 'vendor':
             return
 
+        if await self._close_if_disabled():
+            return
+
         await self.send(text_data=json.dumps({
             'type': 'chat_message',
             'id': event['id'],
@@ -150,6 +157,24 @@ class ChatConsumer(AsyncWebsocketConsumer):
         }))
 
 
+    async def _close_if_disabled(self):
+        """The JWT is only checked on connect, so re-check the officer on use."""
+        if self.revoked:
+            return True
+        if self.sender_type != 'officer' or await self._is_user_active():
+            return False
+        self.revoked = True
+        await self.channel_layer.group_discard(self.group_name, self.channel_name)
+        await self.close(code=4001)
+        return True
+
+    @database_sync_to_async
+    def _is_user_active(self):
+        from django.contrib.auth import get_user_model
+        return get_user_model().objects.filter(
+            pk=self.authenticated_user.pk, is_active=True
+        ).exists()
+
     @database_sync_to_async
     def _get_user_from_jwt(self, token_string):
         try:
@@ -159,7 +184,8 @@ class ChatConsumer(AsyncWebsocketConsumer):
 
             access_token = AccessToken(token_string)
             user_id = access_token['user_id']
-            return User.objects.get(id=user_id, is_active=True, must_change_password=False)
+            user = User.objects.get(id=user_id, is_active=True)
+            return None if user.is_access_restricted else user
         except Exception as exc:
             logger.debug("_get_user_from_jwt failed: %s", str(exc))
             return None

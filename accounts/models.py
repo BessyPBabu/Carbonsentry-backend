@@ -15,6 +15,8 @@ class Organization(models.Model):
     email_verification_sent_at = models.DateTimeField(null=True, blank=True)
     email_verified_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    # Set only on the placeholder created when an existing email registers again
+    reserved_password = models.CharField(max_length=128, blank=True, default="")
 
     class Meta:
         ordering = ["name"]
@@ -82,6 +84,14 @@ class User(AbstractBaseUser, PermissionsMixin):
         ADMIN = "admin", "Admin"
         OFFICER = "officer", "Compliance Officer"
         VIEWER = "viewer", "Viewer"
+        # Invited, no password confirmed yet
+        PENDING = "user", "User"
+
+    class EmailStatus(models.TextChoices):
+        QUEUED = "queued", "Queued"
+        SENT = "sent", "Sent"
+        FAILED = "failed", "Failed"
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     organization = models.ForeignKey(
         Organization,
@@ -95,6 +105,21 @@ class User(AbstractBaseUser, PermissionsMixin):
         choices=Role.choices,
         db_index=True,
     )
+
+    intended_role = models.CharField(
+        max_length=20,
+        choices=[
+            (Role.OFFICER.value, Role.OFFICER.label),
+            (Role.VIEWER.value, Role.VIEWER.label),
+        ],
+        blank=True,
+        default="",
+    )
+    email_status = models.CharField(
+        max_length=10, choices=EmailStatus.choices, blank=True, default=""
+    )
+    invite_sent_at = models.DateTimeField(null=True, blank=True)
+    disabled_at = models.DateTimeField(null=True, blank=True)
 
     is_active = models.BooleanField(default=False, db_index=True)
     is_staff = models.BooleanField(default=False)
@@ -119,3 +144,13 @@ class User(AbstractBaseUser, PermissionsMixin):
 
     def __str__(self):
         return self.email
+
+    @property
+    def is_access_restricted(self):
+        """Signed in, but may only reach the password and profile endpoints."""
+        return self.must_change_password or self.role == self.Role.PENDING
+
+    def confirm_role(self):
+        """Give a pending user the intended role. Call only once they set a password."""
+        if self.role == self.Role.PENDING and self.intended_role:
+            self.role = self.intended_role

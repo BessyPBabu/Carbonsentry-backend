@@ -1,6 +1,6 @@
 import logging
 from django.conf import settings
-from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from rest_framework.views import APIView
 from rest_framework.permissions import AllowAny, IsAuthenticated
@@ -18,15 +18,13 @@ from .serializers import (
 )
 from .permissions import IsAdmin
 from .throttling import RegisterRateThrottle, ResendVerificationRateThrottle
-from .utils.passwords import generate_temp_password
-from .utils.tokens import blacklist_user_tokens
-from .utils.email_verification import (
-    generate_verification_token,
-    hash_token,
-    is_verification_token_valid,
-    send_organization_verification_email,
-    send_password_reset_email,
+from .tasks import (
+    enqueue,
+    queue_invite,
+    queue_temp_password,
+    resend_verification_email_task,
 )
+from .utils.email_verification import hash_token, is_verification_token_valid
 
 logger = logging.getLogger("accounts.views")
 
@@ -41,32 +39,15 @@ class OrganizationRegisterView(APIView):
 
         organization = serializer.save()
 
-        if organization.is_existing_account:
-            logger.info("org.register_existing_email | email_sent=%s", organization.email_sent)
-        else:
-            logger.info(
-                "org.registered | org_id=%s admin_email=%s",
-                organization.id,
-                organization.primary_email,
-            )
-
-        if organization.email_sent:
-            message = "Registration successful! Please check your email to verify your account."
-            next_step = "Check your email and click the verification link to complete registration."
-        else:
-            message = "Registration successful, but we could not send the verification email."
-            next_step = "Request a new verification link to complete registration."
-
         return Response(
             {
-                "message": message,
+                "message": "Registration successful! Please check your email to verify your account.",
                 "email": organization.primary_email,
-                "next_step": next_step,
-                "email_sent": organization.email_sent,
+                "next_step": "Check your email and click the verification link to complete registration.",
             },
             status=status.HTTP_201_CREATED,
         )
-    
+
 class ResendVerificationView(APIView):
     permission_classes = [AllowAny]
     throttle_classes   = [ResendVerificationRateThrottle]
@@ -75,23 +56,8 @@ class ResendVerificationView(APIView):
         serializer = ResendVerificationSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        admin = User.objects.select_related("organization").filter(
-            email=serializer.validated_data["email"],
-            role=User.Role.ADMIN,
-            organization__is_verified=False,
-        ).first()
-
-        if admin:
-            organization = admin.organization
-            token = generate_verification_token()
-            organization.email_verification_token = hash_token(token)
-            organization.email_verification_sent_at = timezone.now()
-            organization.save(update_fields=["email_verification_token", "email_verification_sent_at"])
-            email_sent = send_organization_verification_email(organization, token)
-            logger.info(
-                "org.verification_resent | org_id=%s email_sent=%s",
-                organization.id, email_sent,
-            )
+        # The lookup happens in the task: identical work for every email
+        enqueue(resend_verification_email_task, serializer.validated_data["email"])
 
         return Response({
             "message": "If an unverified account exists with this email, a new verification link has been sent.",
@@ -225,6 +191,7 @@ class UserMeView(APIView):
             "email": user.email,
             "full_name": user.full_name,
             "role": user.role,
+            "intended_role": user.intended_role,
             "is_active": user.is_active,
             "must_change_password": user.must_change_password,
             "organization": {
@@ -250,7 +217,11 @@ class UserListView(generics.ListAPIView):
         params = self.request.query_params
 
         role = params.get("role")
-        if role:
+        if role in (User.Role.OFFICER, User.Role.VIEWER):
+            queryset = queryset.filter(
+                Q(role=role) | Q(role=User.Role.PENDING, intended_role=role)
+            )
+        elif role:
             queryset = queryset.filter(role=role)
 
         account_status = params.get("status")
@@ -298,44 +269,29 @@ class ResetUserPasswordView(APIView):
                 organization=request.user.organization,
             )
 
-            temp_password = generate_temp_password()
-
-            # Send before saving: a failed send leaves the old password in place,
-            # without holding a transaction open across SMTP.
-            if not send_password_reset_email(user, temp_password):
-                logger.error("user.password_reset_failed | user_id=%s reason=email_not_sent", user.id)
+            if not user.is_active:
                 return Response(
-                    {
-                        "error": "The email could not be sent, so the password was not changed. Please try again.",
-                        "email_sent": False,
-                    },
-                    status=status.HTTP_502_BAD_GATEWAY,
+                    {"error": "This account is disabled. Enable it before resetting the password."},
+                    status=status.HTTP_400_BAD_REQUEST,
                 )
 
-            # Only a pending invitee is activated; otherwise is_active is left alone
-            pending_invitee = not user.has_usable_password()
-            user.set_password(temp_password)
-            user.must_change_password = True
-            update_fields = ["password", "must_change_password", "updated_at"]
-            if pending_invitee:
-                user.is_active = True
-                update_fields.append("is_active")
-
-            with transaction.atomic():
-                user.save(update_fields=update_fields)
-                blacklist_user_tokens(user)
+            queue_temp_password(user)
+            user.refresh_from_db(fields=["email_status"])
 
             logger.info(
-                "user.password_reset_by_admin | target=%s by_admin=%s",
-                user.email,
+                "user.password_reset_by_admin | target_id=%s by_admin=%s email_status=%s",
+                user.id,
                 request.user.email,
+                user.email_status,
             )
 
+            if user.email_status == User.EmailStatus.FAILED:
+                message = "The email could not be sent, so the password was not changed. Please try again."
+            else:
+                message = f"A temporary password is being emailed to {user.email}"
+
             return Response(
-                {
-                    "message": f"Password reset successful. A temporary password has been sent to {user.email}",
-                    "email_sent": True,
-                },
+                {"message": message, "email_status": user.email_status},
                 status=status.HTTP_200_OK,
             )
 
@@ -358,3 +314,32 @@ class ResetUserPasswordView(APIView):
                 {"error": "Password reset failed. Please try again."},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+
+
+class ResendInviteView(APIView):
+    permission_classes = [IsAuthenticated, IsAdmin]
+
+    def post(self, request, user_id):
+        user = User.objects.filter(
+            id=user_id, organization=request.user.organization
+        ).first()
+        if not user:
+            return Response({"error": "User not found"}, status=status.HTTP_404_NOT_FOUND)
+        if user.role != User.Role.PENDING or not user.is_active:
+            return Response(
+                {"error": "An invite can only be resent to an enabled user who has not set a password."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        queue_invite(user)
+        user.refresh_from_db(fields=["email_status"])
+        logger.info(
+            "user.invite_resent | target_id=%s by_admin=%s email_status=%s",
+            user.id, request.user.email, user.email_status,
+        )
+
+        if user.email_status == User.EmailStatus.FAILED:
+            message = "The invite email could not be sent. Please try again."
+        else:
+            message = f"A new invite is being emailed to {user.email}"
+        return Response({"message": message, "email_status": user.email_status})
