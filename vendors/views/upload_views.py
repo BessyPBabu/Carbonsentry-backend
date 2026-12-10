@@ -1,4 +1,7 @@
 import logging
+import uuid
+from django.conf import settings
+from django.db import transaction
 from django.utils import timezone
 from django.shortcuts import get_object_or_404
 from rest_framework.views import APIView
@@ -8,10 +11,43 @@ from rest_framework.permissions import AllowAny
 from rest_framework.exceptions import ValidationError
 from django.http import Http404
 from vendors.models import Document, Vendor
-from vendors.serializers.public_upload_serializers import VendorPublicUploadSerializer
+from vendors.serializers.public_upload_serializers import (
+    UPLOADABLE_STATUSES,
+    VendorPublicUploadSerializer,
+)
+from ai_validation.models import DocumentValidation
+from ai_validation.services.reset import reset_validation
+from ai_validation.services.risk_calculator import RiskCalculator
+from audit_logs.services import log_action
 from ai_validation.tasks import validate_document_async
 
 logger = logging.getLogger("vendors.public_upload")
+
+# Checked in order against the validation's reason codes; the codes are never shown
+_REJECTION_MESSAGES = (
+    (("not a carbon compliance", "irrelevant_document"),
+     "The file does not appear to be the requested compliance document."),
+    (("document_expired",), "The document has expired. Please upload a current one."),
+    (("failed_at:input_gate", "failed_at:preprocessing", "timed_out"),
+     "The file could not be read. Please upload a clear, complete copy."),
+    (("missing_co2_value",), "The emissions figure could not be found in the document."),
+    (("authenticity_red_flags",),
+     "The document could not be verified. Please upload the original issued copy."),
+    (("low_confidence",),
+     "The document could not be confirmed. Please upload a clearer, complete copy."),
+)
+_DEFAULT_REJECTION = "The document was not accepted. Please upload a corrected version."
+
+
+def _rejection_reason(document):
+    if document.status != "invalid":
+        return None
+    validation = getattr(document, "validation", None)
+    codes = (validation.flagged_reason if validation else "").lower()
+    for needles, message in _REJECTION_MESSAGES:
+        if any(needle in codes for needle in needles):
+            return message
+    return _DEFAULT_REJECTION
 
 
 class VendorPublicUploadView(APIView):
@@ -39,8 +75,8 @@ class VendorPublicUploadView(APIView):
                 )
             pending_docs = Document.objects.filter(
                 vendor=vendor,
-                status="pending"
-            ).select_related('document_type')
+                status__in=UPLOADABLE_STATUSES,
+            ).select_related('document_type', 'validation')
 
             logger.info(
                 "Upload form accessed",
@@ -52,11 +88,16 @@ class VendorPublicUploadView(APIView):
 
             return Response({
                 "vendor_name": vendor.name,
+                "organization_name": vendor.organization.name,
+                "max_upload_mb": settings.MAX_DOCUMENT_UPLOAD_MB,
                 "pending_documents": [
                     {
                         "id": str(doc.id),
                         "document_type": doc.document_type.name,
                         "document_type_id": str(doc.document_type.id),
+                        "status": doc.status,
+                        "rejection_reason": _rejection_reason(doc),
+                        "expiry_date": doc.expiry_date.isoformat() if doc.expiry_date else None,
                     }
                     for doc in pending_docs
                 ]
@@ -112,38 +153,80 @@ class VendorPublicUploadView(APIView):
                 )
 
             try:
-                document = Document.objects.get(
-                    id=document_id,
-                    vendor=vendor,
-                    status="pending"
+                document_id = uuid.UUID(str(document_id))
+            except ValueError:
+                return Response(
+                    {"document_id": ["Must be a valid UUID."]},
+                    status=status.HTTP_400_BAD_REQUEST,
                 )
-            except Document.DoesNotExist:
+
+            not_found = Response(
+                {"detail": "Document not found or already uploaded"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+            document = Document.objects.filter(
+                id=document_id, vendor=vendor, status__in=UPLOADABLE_STATUSES,
+            ).first()
+            if document is None:
                 logger.warning(
                     "Upload rejected - document not found or already uploaded",
-                    extra={
-                        "vendor_id": str(vendor.id),
-                        "document_id": document_id
-                    }
+                    extra={"vendor_id": str(vendor.id), "document_id": str(document_id)},
                 )
-                return Response(
-                    {"detail": "Document not found or already uploaded"},
-                    status=status.HTTP_404_NOT_FOUND,
-                )
+                return not_found
 
             serializer = VendorPublicUploadSerializer(
                 data=request.data,
                 context={"document": document, "vendor": vendor},
             )
             serializer.is_valid(raise_exception=True)
-            serializer.save()
 
-            document.upload_attempts = (document.upload_attempts or 0) + 1
-            document.save(update_fields=["upload_attempts"])
+            with transaction.atomic():
+                # Re-checked under lock: a concurrent request may have taken this document
+                document = (
+                    Document.objects.select_for_update(of=("self",))
+                    .select_related("document_type")
+                    .filter(id=document_id, vendor=vendor, status__in=UPLOADABLE_STATUSES)
+                    .first()
+                )
+                if document is None:
+                    return not_found
+                serializer.save(document)
+                validation = DocumentValidation.objects.filter(document=document).first()
+                if validation:
+                    reset_validation(validation)
+                version = document.versions.count()
 
-            validate_document_async.delay(str(document.id))
-            
+            # The replaced document may have left the vendor expired or non-compliant
+            try:
+                RiskCalculator().calculate(vendor)
+            except Exception:
+                logger.exception(
+                    "Risk recalculation failed after upload", extra={"vendor_id": str(vendor.id)}
+                )
+
+            log_action(
+                action="document_uploaded",
+                entity_type="Document",
+                entity_id=str(document.id),
+                organization=vendor.organization,
+                request=request,
+                details={
+                    "vendor_id": str(vendor.id),
+                    "file_name": document.file_name,
+                    "version": version,
+                },
+            )
+
+            try:
+                validate_document_async.delay(str(document.id))
+            except Exception:
+                # The file is stored; an officer can trigger validation again
+                logger.exception(
+                    "Validation could not be queued", extra={"document_id": str(document.id)}
+                )
+
             logger.info(
-                "Document uploaded and validation triggered",
+                "Document uploaded",
                 extra={
                     "document_id": str(document.id),
                     "vendor_id": str(vendor.id),
@@ -152,14 +235,15 @@ class VendorPublicUploadView(APIView):
             )
             remaining_pending = Document.objects.filter(
                 vendor=vendor,
-                status="pending"
+                status__in=UPLOADABLE_STATUSES,
             ).exists()
 
             if not remaining_pending:
-                vendor.upload_token = None
-                vendor.upload_token_expires_at = None
-                vendor.save(update_fields=["upload_token", "upload_token_expires_at"])
-                
+                # Only this link: a resend may have issued a newer one meanwhile
+                Vendor.objects.filter(pk=vendor.pk, upload_token=token).update(
+                    upload_token=None, upload_token_expires_at=None,
+                )
+
                 logger.info(
                     "All documents uploaded - token invalidated",
                     extra={"vendor_id": str(vendor.id)}

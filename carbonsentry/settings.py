@@ -186,6 +186,7 @@ STATICFILES_STORAGE = "whitenoise.storage.CompressedManifestStaticFilesStorage"
 
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
+MAX_DOCUMENT_UPLOAD_MB = 10
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
