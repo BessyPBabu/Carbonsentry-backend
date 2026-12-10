@@ -7,7 +7,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import status
 
-from accounts.permissions import IsAdmin, IsOfficer
+from accounts.permissions import IsOfficer
 from vendors.serializers.bulk_upload_serializers import VendorBulkUploadSerializer
 from vendors.services.csv_parser import parse_csv, CsvParsingError
 from vendors.models import VendorBulkUpload
@@ -17,7 +17,7 @@ logger = logging.getLogger("vendors.bulk_upload_view")
 
 
 class VendorBulkUploadView(APIView):
-    permission_classes = [IsAuthenticated, IsOfficer | IsAdmin]
+    permission_classes = [IsAuthenticated, IsOfficer]
 
     def post(self, request):
         serializer = VendorBulkUploadSerializer(data=request.data)

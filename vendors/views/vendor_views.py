@@ -7,7 +7,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.exceptions import ValidationError as DRFValidationError
-from accounts.permissions import IsAdmin, IsOfficer
+from accounts.permissions import IsOfficer, IsViewerReadOnly
 from vendors.models import Vendor, Document, Industry, IndustryRequiredDocument
 from vendors.serializers.vendor_serializers import VendorListSerializer, VendorDetailSerializer
 from vendors.serializers.document_serializers import DocumentListSerializer
@@ -50,12 +50,9 @@ def paginate(queryset, page_number, page_size=50):
 class VendorListCreateView(APIView):
 
     def get_permissions(self):
-
         if self.request.method == "POST":
-            if not self.request.user or not self.request.user.is_authenticated:
-                return [IsAuthenticated()]
-            return [IsAuthenticated(), (IsOfficer() if self.request.user.role == "officer" else IsAdmin())]
-        return [IsAuthenticated()]
+            return [IsAuthenticated(), IsOfficer()]
+        return [IsAuthenticated(), IsViewerReadOnly()]
 
     def get(self, request):
         org = get_organization(request)
@@ -175,7 +172,7 @@ class VendorListCreateView(APIView):
 
 
 class VendorDetailView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsViewerReadOnly]
 
     def get(self, request, vendor_id):
         org = get_organization(request)
@@ -194,7 +191,7 @@ class VendorDetailView(APIView):
 
 
 class VendorDocumentListView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsViewerReadOnly]
 
     def get(self, request, vendor_id):
         org = get_organization(request)
@@ -221,7 +218,7 @@ class VendorDocumentListView(APIView):
 
 
 class VendorSendEmailsView(APIView):
-    permission_classes = [IsAuthenticated, IsOfficer | IsAdmin]
+    permission_classes = [IsAuthenticated, IsOfficer]
 
     def post(self, request):
         vendor_ids = request.data.get("vendor_ids", [])

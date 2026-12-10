@@ -2,11 +2,11 @@ import logging
 
 from django.http import HttpResponse
 from django.utils import timezone
-from rest_framework import status, viewsets
+from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
-from accounts.permissions import IsAdminOrOfficer
+from accounts.permissions import IsAdmin, IsOfficer, IsViewerReadOnly
 from .models import Report
 from .serializers import ApproveReportSerializer, GenerateReportSerializer, ReportSerializer
 from .services import PDFExporter, ReportGenerator
@@ -14,18 +14,24 @@ from .services import PDFExporter, ReportGenerator
 logger = logging.getLogger(__name__)
 
 
-class ReportViewSet(viewsets.ModelViewSet):
+class ReportViewSet(
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    mixins.UpdateModelMixin,
+    mixins.DestroyModelMixin,
+    viewsets.GenericViewSet,
+):
+    # No CreateModelMixin: reports are only created through "generate".
     serializer_class   = ReportSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsViewerReadOnly]
     http_method_names  = ["get", "post", "patch", "delete", "head", "options"]
 
     def get_permissions(self):
-        write_actions = (
-            "update", "partial_update", "destroy", "generate", "approve",
-        )
-        if self.action in write_actions:
-            return [IsAuthenticated(), IsAdminOrOfficer()]
-        return [IsAuthenticated()]
+        if self.action == "approve":
+            return [IsAuthenticated(), IsAdmin()]
+        if self.action in ("update", "partial_update", "destroy", "generate"):
+            return [IsAuthenticated(), IsOfficer()]
+        return [IsAuthenticated(), IsViewerReadOnly()]
 
     def get_queryset(self):
         user = self.request.user
@@ -59,6 +65,14 @@ class ReportViewSet(viewsets.ModelViewSet):
             qs = qs.order_by(ordering)
 
         return qs
+
+    def update(self, request, *args, **kwargs):
+        if self.get_object().status == "approved":
+            return Response(
+                {"error": "Approved reports cannot be edited."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return super().update(request, *args, **kwargs)
 
     def destroy(self, request, *args, **kwargs):
         report = self.get_object()

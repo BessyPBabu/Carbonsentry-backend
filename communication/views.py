@@ -4,6 +4,7 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.pagination import PageNumberPagination
+from accounts.permissions import IsOfficer
 from accounts.throttling import OtpVerifyRateThrottle, TokenValidateRateThrottle
 from django.db.models import Prefetch
 from .models import ChatToken, Message
@@ -26,7 +27,7 @@ class MessagePagination(PageNumberPagination):
 
 
 class ChatVendorListView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsOfficer]
 
     def get(self, request):
         try:
@@ -94,7 +95,7 @@ class ChatVendorListView(APIView):
 
 
 class VendorMessagesView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsOfficer]
 
     def get(self, request, vendor_id):
         try:
@@ -136,15 +137,9 @@ class VendorMessagesView(APIView):
 
 
 class SendChatInviteView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsOfficer]
 
     def post(self, request):
-        if request.user.role not in ("officer", "admin"):
-            return Response(
-                {"error": "Only officers and admins can send chat invitations."},
-                status=status.HTTP_403_FORBIDDEN,
-            )
-
         serializer = SendChatInviteSerializer(data=request.data)
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
@@ -205,7 +200,7 @@ class SendChatInviteView(APIView):
 
 
 class RevokeChatTokenView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsOfficer]
 
     def post(self, request, token_id):
         try:

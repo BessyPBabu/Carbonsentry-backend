@@ -11,6 +11,8 @@ from vendors.models import Document
 
 logger = logging.getLogger("vendors.media_views")
 
+INLINE_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/tiff"}
+
 
 class DocumentFileView(APIView):
     permission_classes = [AllowAny] 
@@ -18,9 +20,6 @@ class DocumentFileView(APIView):
     def get(self, request, document_id):
         try:
             document = Document.objects.select_related('vendor', 'vendor__organization').get(id=document_id)
-            
-            if not document.file:
-                raise Http404("Document file not found")
             
             is_authorized = False
             if request.user.is_authenticated:
@@ -48,6 +47,14 @@ class DocumentFileView(APIView):
                         is_authorized = True
                         logger.debug("Authorized via token (no expiry)")
             
+            # Signed-in outsiders get the same response as for a missing document
+            if not is_authorized and request.user.is_authenticated:
+                logger.warning("Access denied - document: %s, user: %s", document_id, request.user.id)
+                raise Http404("Document not found")
+
+            if not document.file:
+                raise Http404("Document file not found")
+
             if not is_authorized:
                 logger.warning(
                     f"Access denied - document: {document_id}, user: {request.user}",
@@ -66,8 +73,13 @@ class DocumentFileView(APIView):
                 raise Http404("File not found on server")
             
             content_type, _ = mimetypes.guess_type(str(file_path))
-            response = FileResponse(open(file_path, 'rb'), content_type=content_type or 'application/octet-stream')
-            response['Content-Disposition'] = f'inline; filename="{file_path.name}"'
+            # files stored before uploads were restricted must not render in the browser
+            inline = content_type == 'application/pdf' or content_type in INLINE_IMAGE_TYPES
+            if not inline:
+                content_type = 'application/octet-stream'
+            response = FileResponse(open(file_path, 'rb'), content_type=content_type)
+            disposition = 'inline' if inline else 'attachment'
+            response['Content-Disposition'] = f'{disposition}; filename="{file_path.name}"'
             
             logger.info(f"File served: {document_id}")
             return response
@@ -91,10 +103,6 @@ class DocumentDownloadView(APIView):
             except Document.DoesNotExist:
                 raise Http404("Document not found")
             
-            if not document.file:
-                raise Http404("Document file not found")
-            
-            
             is_authorized = False
             
             if request.user.is_authenticated:
@@ -110,6 +118,13 @@ class DocumentDownloadView(APIView):
                 else:
                     logger.warning(f"Download rejected - token expired: {document_id}")
             
+            # Signed-in outsiders get the same response as for a missing document
+            if not is_authorized and request.user.is_authenticated:
+                raise Http404("Document not found")
+
+            if not document.file:
+                raise Http404("Document file not found")
+
             if not is_authorized:
                 return HttpResponse("Unauthorized", status=403)
             file_path = Path(settings.MEDIA_ROOT) / str(document.file)
@@ -118,7 +133,7 @@ class DocumentDownloadView(APIView):
                 raise Http404("File not found on server")
             
             content_type, _ = mimetypes.guess_type(str(file_path))
-            if not content_type:
+            if content_type != 'application/pdf' and content_type not in INLINE_IMAGE_TYPES:
                 content_type = 'application/octet-stream'
             
             response = FileResponse(

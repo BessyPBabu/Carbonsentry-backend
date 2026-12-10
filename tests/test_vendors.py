@@ -603,12 +603,16 @@ class TestConfigEndpoints:
         assert res.status_code == 200
         assert any(i["name"] == "Technology" for i in res.data)
 
-    def test_officer_can_create_industry(self, officer_client):
+    def test_staff_officer_can_create_industry(self, officer_client, officer_user):
+        officer_user.is_staff = True
+        officer_user.save(update_fields=["is_staff"])
         res = officer_client.post(INDUSTRY_URL, {"name": "Finance", "description": ""})
         assert res.status_code == 201
         assert Industry.objects.filter(name="Finance").exists()
 
-    def test_admin_can_create_industry(self, admin_client):
+    def test_staff_admin_can_create_industry(self, admin_client, admin_user):
+        admin_user.is_staff = True
+        admin_user.save(update_fields=["is_staff"])
         res = admin_client.post(INDUSTRY_URL, {"name": "Insurance", "description": ""})
         assert res.status_code == 201
 
@@ -621,7 +625,9 @@ class TestConfigEndpoints:
         res = viewer_client.get(INDUSTRY_URL)
         assert res.status_code == 200
 
-    def test_create_industry_empty_name_400(self, officer_client):
+    def test_create_industry_empty_name_400(self, officer_client, officer_user):
+        officer_user.is_staff = True
+        officer_user.save(update_fields=["is_staff"])
         assert officer_client.post(INDUSTRY_URL, {"name": "   "}).status_code == 400
 
     def test_list_document_types(self, officer_client, doc_type):
@@ -629,7 +635,9 @@ class TestConfigEndpoints:
         assert res.status_code == 200
         assert any(d["name"] == "Emission Report" for d in res.data)
 
-    def test_officer_can_create_document_type(self, officer_client):
+    def test_staff_officer_can_create_document_type(self, officer_client, officer_user):
+        officer_user.is_staff = True
+        officer_user.save(update_fields=["is_staff"])
         assert officer_client.post(DOC_TYPE_URL, {"name": "New Doc", "description": ""}).status_code == 201
 
     def test_viewer_cannot_create_document_type(self, viewer_client):
@@ -642,7 +650,9 @@ class TestConfigEndpoints:
         })
         assert res.status_code == 403
 
-    def test_officer_can_create_industry_document_mapping(self, officer_client, industry, doc_type):
+    def test_staff_officer_can_create_industry_document_mapping(self, officer_client, officer_user, industry, doc_type):
+        officer_user.is_staff = True
+        officer_user.save(update_fields=["is_staff"])
         res = officer_client.post("/api/vendors/config/industry-documents/", {
             "industry": str(industry.id), "document_type": str(doc_type.id), "mandatory": True,
         })

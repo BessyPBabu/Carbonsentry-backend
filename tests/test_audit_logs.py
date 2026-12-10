@@ -162,9 +162,9 @@ class TestAuditLogViewSet:
         res = officer_client.get(AUDIT_LOG_URL)
         assert res.status_code == 200
 
-    def test_viewer_can_list(self, viewer_client, audit_log):
+    def test_viewer_cannot_list(self, viewer_client, audit_log):
         res = viewer_client.get(AUDIT_LOG_URL)
-        assert res.status_code == 200
+        assert res.status_code == 403
 
     def test_response_has_pagination(self, admin_client, audit_log):
         res = admin_client.get(AUDIT_LOG_URL)

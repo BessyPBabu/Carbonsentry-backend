@@ -9,7 +9,7 @@ from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from accounts.permissions import IsAdmin, IsAdminOrOfficer
+from accounts.permissions import IsAdmin, IsAdminOrOfficer, IsOfficer, IsViewerReadOnly
 from .models import DocumentValidation, VendorRiskProfile, ManualReviewQueue, AIAuditLog, IndustryEmissionThreshold
 from .serializers import (
     DocumentValidationSerializer,
@@ -25,12 +25,12 @@ logger = logging.getLogger(__name__)
 
 class DocumentValidationViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = DocumentValidationSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsViewerReadOnly]
 
     def get_permissions(self):
-        if self.action in ("trigger_validation", "audit_logs"):
-            return [IsAuthenticated(), IsAdminOrOfficer()]
-        return [IsAuthenticated()]
+        if self.action in ("trigger_validation", "audit_logs", "statistics", "recent"):
+            return [IsAuthenticated(), IsOfficer()]
+        return [IsAuthenticated(), IsViewerReadOnly()]
 
     def get_queryset(self):
         try:
@@ -134,12 +134,12 @@ class DocumentValidationViewSet(viewsets.ReadOnlyModelViewSet):
 
 class VendorRiskProfileViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = VendorRiskProfileSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsViewerReadOnly]
 
     def get_permissions(self):
-        if self.action == "recalculate":
-            return [IsAuthenticated(), IsAdminOrOfficer()]
-        return [IsAuthenticated()]
+        if self.action in ("recalculate", "dashboard_stats", "high_risk"):
+            return [IsAuthenticated(), IsOfficer()]
+        return [IsAuthenticated(), IsViewerReadOnly()]
 
     def get_queryset(self):
         try:
@@ -198,16 +198,20 @@ class VendorRiskProfileViewSet(viewsets.ReadOnlyModelViewSet):
             updated = RiskCalculator().calculate(profile.vendor)
             logger.info("recalculate: done for vendor %s new_level=%s", profile.vendor.id, updated.risk_level)
             return Response(self.get_serializer(updated).data)
+        except Http404:
+            raise
         except Exception:
             logger.exception("recalculate: error for profile %s", pk)
             return Response({"error": "Failed to recalculate risk"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
-class ManualReviewQueueViewSet(viewsets.ModelViewSet):
+class ManualReviewQueueViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = ManualReviewQueueSerializer
     permission_classes = [IsAuthenticated]
 
     def get_permissions(self):
+        if self.action in ("assign", "resolve"):
+            return [IsAuthenticated(), IsOfficer()]
         return [IsAuthenticated(), IsAdminOrOfficer()]
 
     def get_queryset(self):
@@ -258,6 +262,8 @@ class ManualReviewQueueViewSet(viewsets.ModelViewSet):
             review.status = "in_progress"
             review.save(update_fields=["assigned_to", "status"])
             return Response(self.get_serializer(review).data)
+        except Http404:
+            raise
         except Exception:
             logger.exception("assign: error for review %s", pk)
             return Response({"error": "Failed to assign review"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -306,6 +312,8 @@ class ManualReviewQueueViewSet(viewsets.ModelViewSet):
             )
             return Response(self.get_serializer(review).data)
 
+        except Http404:
+            raise
         except Exception:
             logger.exception("resolve: error for review %s", pk)
             return Response({"error": "Failed to resolve review"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -369,7 +377,7 @@ class AIMonitoringView(APIView):
 
 
 class IndustryEmissionThresholdListView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsViewerReadOnly]
 
     def get(self, request):
         try:

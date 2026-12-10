@@ -5,6 +5,7 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.permissions import AllowAny
+from rest_framework.exceptions import ValidationError
 from django.http import Http404
 from vendors.models import Document, Vendor
 from vendors.serializers.public_upload_serializers import VendorPublicUploadSerializer
@@ -181,6 +182,9 @@ class VendorPublicUploadView(APIView):
                 {"detail": "Invalid upload link. Please check your email for the correct link."},
                 status=status.HTTP_404_NOT_FOUND,
             )
+
+        except ValidationError:
+            raise  # a 400 with the field errors, not a 500
 
         except Exception as e:
             logger.exception(
