@@ -1,9 +1,14 @@
+from django.core.validators import FileExtensionValidator
 from django.utils import timezone
 from rest_framework import serializers
 
 
 class VendorPublicUploadSerializer(serializers.Serializer):
-    file = serializers.FileField()
+    # The extension decides the content type the file is later served with, so
+    # anything a browser could execute (html, svg, ...) must never be stored.
+    file = serializers.FileField(
+        validators=[FileExtensionValidator(["pdf", "jpg", "jpeg", "png", "webp", "tiff", "tif"])]
+    )
     document_id = serializers.UUIDField(required=True)
     expiry_date = serializers.DateField(required=False, allow_null=True)
 

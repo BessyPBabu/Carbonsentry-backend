@@ -16,7 +16,7 @@ from .serializers import (
     EditUserSerializer,
     ResendVerificationSerializer,
 )
-from .permissions import IsAdmin
+from .permissions import IsAdmin, IsViewerReadOnly
 from .throttling import RegisterRateThrottle, ResendVerificationRateThrottle
 from .tasks import (
     enqueue,
@@ -176,12 +176,12 @@ class OrganizationMeView(APIView):
 
     def get_permissions(self):
         if self.request.method == "GET":
-            return [IsAuthenticated()]
+            return [IsAuthenticated(), IsViewerReadOnly()]
         return [IsAuthenticated(), IsAdmin()]
 
 
 class UserMeView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsViewerReadOnly]
 
     def get(self, request):
         user = request.user

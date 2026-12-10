@@ -65,3 +65,22 @@ class IsAdminOrOfficer(BasePermission):
             and request.user.is_active
             and request.user.role in (User.Role.ADMIN, User.Role.OFFICER)
         )
+
+
+class IsViewerReadOnly(BasePermission):
+    """Viewers may only use safe methods; other roles are unaffected."""
+
+    def has_permission(self, request, view):
+        return (
+            request.method in SAFE_METHODS
+            or getattr(request.user, "role", None) != User.Role.VIEWER
+        )
+
+
+class IsPlatformStaff(BasePermission):
+    def has_permission(self, request, view):
+        return bool(
+            request.user
+            and request.user.is_authenticated
+            and request.user.is_staff
+        )

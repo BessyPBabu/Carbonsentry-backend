@@ -1,11 +1,11 @@
 import logging
 
 from rest_framework.views import APIView
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import IsAuthenticated, SAFE_METHODS
 from rest_framework.response import Response
 from rest_framework import status
 
-from accounts.permissions import IsAdminOrOfficer
+from accounts.permissions import IsPlatformStaff, IsViewerReadOnly
 from vendors.models import Industry, DocumentType, IndustryRequiredDocument
 from vendors.serializers.industry_serializers import IndustrySerializer
 from vendors.serializers.document_type_serializers import DocumentTypeSerializer
@@ -19,9 +19,9 @@ logger = logging.getLogger("vendors.config_views")
 class IndustryListCreateView(APIView):
 
     def get_permissions(self):
-        if self.request.method == "POST":
-            return [IsAuthenticated(), IsAdminOrOfficer()]
-        return [IsAuthenticated()]
+        if self.request.method not in SAFE_METHODS:
+            return [IsAuthenticated(), IsViewerReadOnly(), IsPlatformStaff()]
+        return [IsAuthenticated(), IsViewerReadOnly()]
 
     def get(self, request):
         industries = Industry.objects.all().order_by("name")
@@ -38,9 +38,9 @@ class IndustryListCreateView(APIView):
 class DocumentTypeListCreateView(APIView):
 
     def get_permissions(self):
-        if self.request.method == "POST":
-            return [IsAuthenticated(), IsAdminOrOfficer()]
-        return [IsAuthenticated()]
+        if self.request.method not in SAFE_METHODS:
+            return [IsAuthenticated(), IsViewerReadOnly(), IsPlatformStaff()]
+        return [IsAuthenticated(), IsViewerReadOnly()]
 
     def get(self, request):
         docs = DocumentType.objects.all().order_by("name")
@@ -57,9 +57,9 @@ class DocumentTypeListCreateView(APIView):
 class IndustryRequiredDocumentListCreateView(APIView):
 
     def get_permissions(self):
-        if self.request.method == "POST":
-            return [IsAuthenticated(), IsAdminOrOfficer()]
-        return [IsAuthenticated()]
+        if self.request.method not in SAFE_METHODS:
+            return [IsAuthenticated(), IsViewerReadOnly(), IsPlatformStaff()]
+        return [IsAuthenticated(), IsViewerReadOnly()]
 
     def get(self, request):
         mappings = (

@@ -8,7 +8,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from accounts.permissions import IsAdminOrOfficer
+from accounts.permissions import IsOfficer, IsViewerReadOnly
 from audit_logs.services import log_action
 from vendors.models import Document
 from vendors.serializers.document_serializers import (
@@ -22,7 +22,7 @@ logger = logging.getLogger("vendors.document_views")
 
 
 class DocumentListView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsViewerReadOnly]
 
     def get(self, request):
         try:
@@ -97,7 +97,7 @@ class DocumentListView(APIView):
 
 
 class DocumentDetailView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsViewerReadOnly]
 
     def get(self, request, document_id):
         try:
@@ -139,7 +139,7 @@ class DocumentResendLinkView(APIView):
 
     Frontend must show the resend button for all three statuses.
     """
-    permission_classes = [IsAuthenticated, IsAdminOrOfficer]
+    permission_classes = [IsAuthenticated, IsOfficer]
 
     def post(self, request, document_id):
         # ── Fetch document ────────────────────────────────────────────────

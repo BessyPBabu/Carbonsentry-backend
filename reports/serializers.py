@@ -22,7 +22,8 @@ class ReportSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = [
             "id", "status", "data", "generated_by", "generated_at",
-            "approved_by", "approved_at",
+            "approved_by", "approved_at", "approval_notes",
+            "vendor", "report_type", "date_from", "date_to",
         ]
 
     def to_representation(self, instance):

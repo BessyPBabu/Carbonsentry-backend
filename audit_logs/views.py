@@ -8,6 +8,7 @@ from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from accounts.permissions import IsAdminOrOfficer
 from .models import AuditLog
 from .serializers import AuditLogSerializer
 
@@ -16,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 class AuditLogViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = AuditLogSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminOrOfficer]
 
     def get_queryset(self):
         try:

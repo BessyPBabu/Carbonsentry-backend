@@ -215,13 +215,13 @@ class TestGenerateReport:
         assert Report.objects.filter(title="Test Report").exists()
 
     @patch("reports.views.ReportGenerator")
-    def test_admin_can_generate_report(self, MockGen, admin_client):
+    def test_admin_cannot_generate_report(self, MockGen, admin_client):
         MockGen.return_value.generate.return_value = {"summary": {}}
         res = admin_client.post(GENERATE_URL, {
             "report_type": "compliance_summary",
             "title": "Admin Report",
         }, format="json")
-        assert res.status_code == 201
+        assert res.status_code == 403
 
     @patch("reports.views.ReportGenerator")
     def test_generated_report_has_status_generated(self, MockGen, officer_client):
@@ -323,28 +323,28 @@ class TestGenerateReport:
 @pytest.mark.django_db
 class TestApproveReport:
 
-    def test_officer_can_approve_generated_report(self, officer_client, generated_report):
+    def test_officer_cannot_approve_generated_report(self, officer_client, generated_report):
         res = officer_client.patch(approve_url(generated_report.id), {}, format="json")
-        assert res.status_code == 200
+        assert res.status_code == 403
         generated_report.refresh_from_db()
-        assert generated_report.status == "approved"
+        assert generated_report.status == "generated"
 
     def test_admin_can_approve_generated_report(self, admin_client, generated_report):
         res = admin_client.patch(approve_url(generated_report.id), {}, format="json")
         assert res.status_code == 200
 
-    def test_approval_sets_approved_by(self, officer_client, generated_report, officer_user):
-        officer_client.patch(approve_url(generated_report.id), {}, format="json")
+    def test_approval_sets_approved_by(self, admin_client, generated_report, admin_user):
+        admin_client.patch(approve_url(generated_report.id), {}, format="json")
         generated_report.refresh_from_db()
-        assert generated_report.approved_by == officer_user
+        assert generated_report.approved_by == admin_user
 
-    def test_approval_sets_approved_at_timestamp(self, officer_client, generated_report):
-        officer_client.patch(approve_url(generated_report.id), {}, format="json")
+    def test_approval_sets_approved_at_timestamp(self, admin_client, generated_report):
+        admin_client.patch(approve_url(generated_report.id), {}, format="json")
         generated_report.refresh_from_db()
         assert generated_report.approved_at is not None
 
-    def test_approval_notes_saved(self, officer_client, generated_report):
-        officer_client.patch(approve_url(generated_report.id), {
+    def test_approval_notes_saved(self, admin_client, generated_report):
+        admin_client.patch(approve_url(generated_report.id), {
             "approval_notes": "Reviewed and approved"
         }, format="json")
         generated_report.refresh_from_db()
@@ -354,12 +354,12 @@ class TestApproveReport:
         res = viewer_client.patch(approve_url(generated_report.id), {}, format="json")
         assert res.status_code == 403
 
-    def test_cannot_approve_already_approved(self, officer_client, approved_report):
-        res = officer_client.patch(approve_url(approved_report.id), {}, format="json")
+    def test_cannot_approve_already_approved(self, admin_client, approved_report):
+        res = admin_client.patch(approve_url(approved_report.id), {}, format="json")
         assert res.status_code == 400
 
-    def test_cannot_approve_draft(self, officer_client, draft_report):
-        res = officer_client.patch(approve_url(draft_report.id), {}, format="json")
+    def test_cannot_approve_draft(self, admin_client, draft_report):
+        res = admin_client.patch(approve_url(draft_report.id), {}, format="json")
         assert res.status_code == 400
 
     def test_unauthenticated_blocked(self, anon_client, generated_report):

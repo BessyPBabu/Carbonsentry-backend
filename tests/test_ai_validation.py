@@ -401,18 +401,18 @@ class TestDocumentValidationViewSet:
         assert res.status_code == 403
         assert "secret prompt" not in str(res.content)
 
-    def test_admin_can_read_audit_logs(self, admin_client, completed_validation):
-        assert admin_client.get(validation_logs_url(completed_validation.id)).status_code == 200
+    def test_admin_cannot_read_audit_logs(self, admin_client, completed_validation):
+        assert admin_client.get(validation_logs_url(completed_validation.id)).status_code == 403
 
-    def test_audit_logs_of_other_org_are_not_visible(self, admin_client, org_b_validations):
+    def test_audit_logs_of_other_org_are_not_visible(self, officer_client, org_b_validations):
         other = DocumentValidation.objects.get(document__vendor__organization=org_b_validations, status="processing")
-        assert admin_client.get(validation_logs_url(other.id)).status_code == 404
+        assert officer_client.get(validation_logs_url(other.id)).status_code == 404
 
-    def test_viewer_still_reads_validation_statistics(self, viewer_client, completed_validation):
-        assert viewer_client.get("/api/ai-validation/validations/statistics/").status_code == 200
+    def test_viewer_cannot_read_validation_statistics(self, viewer_client, completed_validation):
+        assert viewer_client.get("/api/ai-validation/validations/statistics/").status_code == 403
 
-    def test_viewer_still_reads_dashboard_stats(self, viewer_client, risk_profile):
-        assert viewer_client.get("/api/ai-validation/risk-profiles/dashboard_stats/").status_code == 200
+    def test_viewer_cannot_read_dashboard_stats(self, viewer_client, risk_profile):
+        assert viewer_client.get("/api/ai-validation/risk-profiles/dashboard_stats/").status_code == 403
 
     def test_audit_logs_endpoint(self, officer_client, completed_validation):
         AIAuditLog.objects.create(
@@ -1040,16 +1040,16 @@ class TestAIMonitoringView:
         ))
         assert total == DocumentValidation.objects.count()
 
-    def test_rejected_review_counts_as_invalid_only(self, admin_client, flagged_validation, review_item):
-        res = admin_client.post(review_resolve_url(review_item.id), {"decision": "rejected"}, format="json")
+    def test_rejected_review_counts_as_invalid_only(self, admin_client, officer_client, flagged_validation, review_item):
+        res = officer_client.post(review_resolve_url(review_item.id), {"decision": "rejected"}, format="json")
         assert res.status_code == 200
         metrics = admin_client.get(MONITORING_URL).data["metrics"]
         assert metrics["validations_invalid"] == 1
         assert metrics["validations_review"] == 0
         assert metrics["validations_valid"] == 0
 
-    def test_approved_review_counts_as_valid_only(self, admin_client, flagged_validation, review_item):
-        admin_client.post(review_resolve_url(review_item.id), {"decision": "approved"}, format="json")
+    def test_approved_review_counts_as_valid_only(self, admin_client, officer_client, flagged_validation, review_item):
+        officer_client.post(review_resolve_url(review_item.id), {"decision": "approved"}, format="json")
         metrics = admin_client.get(MONITORING_URL).data["metrics"]
         assert metrics["validations_valid"] == 1
         assert metrics["validations_review"] == 0

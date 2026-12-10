@@ -34,6 +34,11 @@ class ChatConsumer(AsyncWebsocketConsumer):
                 await self.close(code=4001)
                 return
 
+            if not await self._is_active_officer(user):
+                logger.warning("ChatConsumer: non-officer refused | user=%s", user.id)
+                await self.close(code=4003)
+                return
+
             vendor_ok = await self._vendor_belongs_to_org(self.vendor_id, user)
             if not vendor_ok:
                 logger.warning(
@@ -58,6 +63,7 @@ class ChatConsumer(AsyncWebsocketConsumer):
                 await self.close(code=4002)
                 return
 
+            self.chat_token_id = token_obj.pk
             self.vendor_sender_name = await self._get_vendor_name(self.vendor_id)
             self.sender_type = 'vendor'
             logger.info("ChatConsumer: vendor connected | vendor=%s", self.vendor_id)
@@ -158,22 +164,35 @@ class ChatConsumer(AsyncWebsocketConsumer):
 
 
     async def _close_if_disabled(self):
-        """The JWT is only checked on connect, so re-check the officer on use."""
+        """Credentials are only checked on connect, so re-check them on use."""
         if self.revoked:
             return True
-        if self.sender_type != 'officer' or await self._is_user_active():
+        if self.sender_type == 'officer':
+            still_allowed = await self._is_active_officer(self.authenticated_user)
+            code = 4001
+        else:
+            still_allowed, code = await self._is_chat_token_valid(), 4002
+        if still_allowed:
             return False
         self.revoked = True
         await self.channel_layer.group_discard(self.group_name, self.channel_name)
-        await self.close(code=4001)
+        await self.close(code=code)
         return True
 
     @database_sync_to_async
-    def _is_user_active(self):
+    def _is_chat_token_valid(self):
+        from communication.models import ChatToken
+        token = ChatToken.objects.filter(pk=self.chat_token_id).first()
+        return bool(token and token.is_valid)
+
+    @database_sync_to_async
+    def _is_active_officer(self, user):
         from django.contrib.auth import get_user_model
-        return get_user_model().objects.filter(
-            pk=self.authenticated_user.pk, is_active=True
-        ).exists()
+        User = get_user_model()
+        current = User.objects.filter(
+            pk=user.pk, is_active=True, role=User.Role.OFFICER
+        ).first()
+        return bool(current and not current.is_access_restricted)
 
     @database_sync_to_async
     def _get_user_from_jwt(self, token_string):
