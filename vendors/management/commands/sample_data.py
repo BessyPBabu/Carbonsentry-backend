@@ -32,6 +32,7 @@ class Command(BaseCommand):
         for name, description in industries_data:
             industry, created = Industry.objects.get_or_create(
                 name=name,
+                organization=None,
                 defaults={"description": description}
             )
             industries[name] = industry
@@ -60,6 +61,7 @@ class Command(BaseCommand):
         for name, description in document_types_data:
             doc_type, created = DocumentType.objects.get_or_create(
                 name=name,
+                organization=None,
                 defaults={"description": description}
             )
             doc_types[name] = doc_type

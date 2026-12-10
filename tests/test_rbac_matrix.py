@@ -229,7 +229,10 @@ endpoint(V + "/send-emails/", "officer",
          get=(officer_only(405), None),
          post=(officer_only(200, 404), {"vendor_ids": ["{vendor}"]}))
 endpoint(V + "/", "member", get=(everyone(200), None), post=(officer_only(400), {}))
-endpoint(V + "/{vendor}/", "member", get=(member_object(), None))
+endpoint(V + "/{vendor}/", "member", get=(member_object(), None),
+         patch=(officer_only(200, 404), {"name": "Renamed Vendor"}))
+endpoint(V + "/send-emails/11111111-1111-1111-1111-111111111111/", "officer",
+         get=(officer_only(404), None))
 endpoint(V + "/{vendor}/documents/", "member", get=(member_object(), None))
 endpoint(V + "/documents/{document}/resend-link/", "officer",
          get=(officer_only(405), None), post=(officer_only(200, 404), {}))

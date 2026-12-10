@@ -11,6 +11,8 @@ from accounts.permissions import IsOfficer
 from vendors.serializers.bulk_upload_serializers import VendorBulkUploadSerializer
 from vendors.services.csv_parser import parse_csv, CsvParsingError
 from vendors.models import VendorBulkUpload
+from vendors.services.bulk_import import import_vendors
+from vendors.services.email_jobs import EmailQueueError, queue_vendor_emails
 from audit_logs.services import log_action
 
 logger = logging.getLogger("vendors.bulk_upload_view")
@@ -28,6 +30,12 @@ class VendorBulkUploadView(APIView):
         user        = request.user
         org         = user.organization
 
+        try:
+            rows = list(parse_csv(csv_file))
+        except CsvParsingError as exc:
+            logger.warning("bulk_upload.csv_parse_failed | error=%s", exc)
+            return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
         bulk_upload = VendorBulkUpload.objects.create(
             organization=org,
             uploaded_by=user,
@@ -38,55 +46,15 @@ class VendorBulkUploadView(APIView):
 
         logger.info(
             "bulk_upload.started | id=%s user=%s org=%s send_emails=%s",
-            bulk_upload.id, user.email, org.name, send_emails,
+            bulk_upload.id, user.id, org.id, send_emails,
         )
 
-        try:
-            rows = list(parse_csv(csv_file))
-        except CsvParsingError as exc:
-            logger.warning("bulk_upload.csv_parse_failed | error=%s", exc)
-            return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        vendors, error_summary = import_vendors(org, user, rows)
 
-        from vendors.services.industry_mapper import get_or_create_industry
-        from vendors.services.vendor_creator import VendorCreatorService, VendorCreationError
-
-        total_rows    = 0
-        success_count = 0
-        failure_count = 0
-        error_summary = []
-        created_ids   = []
-        created_vendors = []
-
-        for row_number, row in rows:
-            total_rows += 1
-            try:
-                industry = get_or_create_industry(row.get("industry", ""))
-                vendor   = VendorCreatorService.create_vendor(
-                    organization=org,
-                    data=row,
-                    industry=industry,
-                    send_emails=False,  # we batch-send below after all vendors created
-                )
-                success_count += 1
-                created_ids.append(str(vendor.id))
-                created_vendors.append(vendor)
-
-                log_action(
-                    action='vendor_created',
-                    entity_type='Vendor',
-                    entity_id=str(vendor.id),
-                    organization=org,
-                    actor=user,
-                    details={'name': vendor.name, 'source': 'bulk_upload'},
-                )
-
-            except (VendorCreationError, ValueError) as exc:
-                failure_count += 1
-                error_summary.append({"row": row_number, "error": str(exc), "data": row})
-            except Exception:
-                failure_count += 1
-                logger.exception("bulk_upload.row_error | row=%s", row_number)
-                error_summary.append({"row": row_number, "error": "Unexpected error", "data": row})
+        total_rows    = len(rows)
+        success_count = len(vendors)
+        failure_count = len(error_summary)
+        created_ids   = [str(vendor.id) for vendor in vendors]
 
         bulk_upload.total_rows    = total_rows
         bulk_upload.success_count = success_count
@@ -94,17 +62,14 @@ class VendorBulkUploadView(APIView):
         bulk_upload.error_summary = error_summary
         bulk_upload.save()
 
-        # Queue bulk email via Celery — avoids Mailtrap rate limits
-        if send_emails and created_vendors:
-            from vendors.services.email_tasks import send_bulk_vendor_emails_task
-            send_bulk_vendor_emails_task.delay({
-                'organization_id': str(org.id),
-                'vendor_ids': created_ids,
-            })
-            logger.info(
-                "bulk_upload.emails_queued | count=%d org=%s",
-                len(created_ids), org.id,
-            )
+        email_job_id = None
+        if send_emails and created_ids:
+            try:
+                email_job_id = queue_vendor_emails(org, created_ids, actor=user)
+            except EmailQueueError:
+                # The vendors exist; report that no emails were queued.
+                logger.warning("bulk_upload.emails_not_queued | id=%s", bulk_upload.id)
+        emails_queued = email_job_id is not None
 
         log_action(
             action='vendor_created',
@@ -116,7 +81,7 @@ class VendorBulkUploadView(APIView):
                 'total': total_rows,
                 'success': success_count,
                 'failed': failure_count,
-                'emails_queued': send_emails and len(created_ids) > 0,
+                'emails_queued': emails_queued,
             },
         )
 
@@ -132,5 +97,6 @@ class VendorBulkUploadView(APIView):
             "failure_count":   failure_count,
             "error_summary":   error_summary,
             "vendor_ids":      created_ids,
-            "emails_queued":   send_emails and len(created_ids) > 0,
+            "emails_queued":   emails_queued,
+            "email_job_id":    email_job_id,
         })

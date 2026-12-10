@@ -34,96 +34,165 @@ def send_bulk_vendor_emails_task(self, campaign_data: dict):
     from vendors.models import EmailCampaign, EmailDispatch
     from accounts.models import Organization
 
+    from accounts.models import User
+    from audit_logs.services import log_action
+    from vendors.services.email_jobs import new_state, save_job
+
     org_id    = campaign_data['organization_id']
     vendor_ids = campaign_data['vendor_ids']
+    job_id = campaign_data.get('job_id')
+    state = new_state(job_id, len(vendor_ids))
+
+    def record(outcome=None):
+        if outcome:
+            state[outcome] += 1
+        if job_id:
+            save_job(org_id, state)
 
     try:
         organization = Organization.objects.get(id=org_id)
     except Organization.DoesNotExist:
         logger.error("send_bulk_vendor_emails_task: org %s not found", org_id)
+        state.update(status='completed', failed=state['total'])
+        record()
         return
+
+    actor = None
+    if campaign_data.get('actor_id'):
+        actor = User.objects.filter(
+            id=campaign_data['actor_id'], organization=organization,
+        ).first()
 
     vendors = Vendor.objects.filter(
         id__in=vendor_ids,
         organization=organization,
     ).select_related('industry')
 
+    # A redelivered or retried job must not email anyone a second time
+    if job_id:
+        already_sent = EmailDispatch.objects.filter(
+            campaign__organization=organization, campaign__job_id=job_id, status='sent',
+        ).values_list('vendor_id', flat=True)
+        state['sent'] = len(set(already_sent))
+        vendors = vendors.exclude(id__in=already_sent)
+
+    def finish():
+        # Whatever was neither sent nor failed (e.g. deleted vendors) was skipped
+        state['skipped'] = state['total'] - state['sent'] - state['failed']
+        state['status'] = 'completed'
+        record()
+
     from collections import defaultdict
     grouped = defaultdict(list)
     for v in vendors:
         grouped[v.industry].append(v)
 
-    total_sent = 0
-    total_failed = 0
+    def send_all():
+        for industry, vendor_list in grouped.items():
+            campaign = EmailCampaign.objects.create(
+                organization=organization,
+                industry=industry,
+                subject=f"Carbon Compliance Documents Required — {industry.name}",
+                body_template="",
+                job_id=job_id,
+            )
 
-    for industry, vendor_list in grouped.items():
-        campaign = EmailCampaign.objects.create(
-            organization=organization,
-            industry=industry,
-            subject=f"Carbon Compliance Documents Required — {industry.name}",
-            body_template="",
-        )
+            for vendor in vendor_list:
+                pending_docs = Document.objects.filter(vendor=vendor, status__in=('pending', 'invalid', 'expired'))
 
-        for vendor in vendor_list:
-            pending_docs = Document.objects.filter(vendor=vendor, status__in=('pending', 'invalid', 'expired'))
+                if not pending_docs.exists():
+                    logger.info("send_bulk_vendor_emails_task: skipping vendor=%s no pending docs", vendor.id)
+                    record('skipped')
+                    continue
 
-            if not pending_docs.exists():
-                logger.info("send_bulk_vendor_emails_task: skipping vendor=%s no pending docs", vendor.id)
-                continue
+                # The address may have been changed since the job started
+                email = Vendor.objects.filter(pk=vendor.pk).values_list(
+                    'contact_email', flat=True,
+                ).first()
+                if email is None:
+                    record('skipped')
+                    continue
+                vendor.contact_email = email
 
-            try:
-                token = UploadTokenService.generate_for_vendor(vendor)
-                doc_list = "\n".join([f"- {d.document_type.name}" for d in pending_docs])
-                upload_link = f"{settings.FRONTEND_URL}/upload/{token}"
-                body = _build_email_body(vendor, doc_list, upload_link)
+                try:
+                    token = UploadTokenService.generate_for_vendor(vendor)
+                    doc_list = "\n".join([f"- {d.document_type.name}" for d in pending_docs])
+                    upload_link = f"{settings.FRONTEND_URL}/upload/{token}"
+                    body = _build_email_body(vendor, doc_list, upload_link)
 
-                # Rate-limit gap — critical for Mailtrap sandbox
-                time.sleep(_EMAIL_GAP_SECONDS)
+                    # Rate-limit gap — critical for Mailtrap sandbox
+                    time.sleep(_EMAIL_GAP_SECONDS)
 
-                EmailService.send(
-                    subject=campaign.subject,
-                    body=body,
-                    recipient=vendor.contact_email,
-                )
+                    EmailService.send(
+                        subject=campaign.subject,
+                        body=body,
+                        recipient=vendor.contact_email,
+                    )
 
-                EmailDispatch.objects.create(
-                    campaign=campaign,
-                    vendor=vendor,
-                    recipient_email=vendor.contact_email,
-                    status='sent',
-                )
-                total_sent += 1
-                logger.info(
-                    "send_bulk_vendor_emails_task: sent vendor=%s email=%s",
-                    vendor.id, vendor.contact_email,
-                )
+                    EmailDispatch.objects.create(
+                        campaign=campaign,
+                        vendor=vendor,
+                        recipient_email=vendor.contact_email,
+                        status='sent',
+                    )
+                    record('sent')
+                    log_action(
+                        action='email_sent',
+                        entity_type='Vendor',
+                        entity_id=str(vendor.id),
+                        organization=organization,
+                        actor=actor,
+                        details={'name': vendor.name, 'campaign_id': str(campaign.id)},
+                    )
+                    logger.info(
+                        "send_bulk_vendor_emails_task: sent vendor=%s email=%s",
+                        vendor.id, vendor.contact_email,
+                    )
 
-            except Exception as exc:
-                total_failed += 1
-                logger.error(
-                    "send_bulk_vendor_emails_task: failed vendor=%s — %s",
-                    vendor.id, exc,
-                )
-                EmailDispatch.objects.create(
-                    campaign=campaign,
-                    vendor=vendor,
-                    recipient_email=vendor.contact_email,
-                    status='failed',
-                    error_message=str(exc)[:500],
-                )
+                except Exception as exc:
+                    record('failed')
+                    logger.error(
+                        "send_bulk_vendor_emails_task: failed vendor=%s — %s",
+                        vendor.id, exc,
+                    )
+                    EmailDispatch.objects.create(
+                        campaign=campaign,
+                        vendor=vendor,
+                        recipient_email=vendor.contact_email,
+                        status='failed',
+                        error_message=str(exc)[:500],
+                    )
+
+    try:
+        send_all()
+    except Exception:
+        logger.exception("send_bulk_vendor_emails_task: aborted job=%s org=%s", job_id, org_id)
+        # Report the partial counts; the rest counts as failed
+        state['failed'] = state['total'] - state['sent'] - state['skipped']
+        finish()
+        if not self.request.is_eager:
+            raise
+        # Raised eagerly this would reach the request as "could not be queued",
+        # and sending again would double-email the vendors already done.
+        return
 
     logger.info(
         "send_bulk_vendor_emails_task: done org=%s sent=%d failed=%d",
-        org_id, total_sent, total_failed,
+        org_id, state['sent'], state['failed'],
     )
 
-    if total_sent == 0 and total_failed > 0:
+    # Retry a total failure on a real worker only: run eagerly, retry() would
+    # raise into the web request.
+    if (state['sent'] == 0 and state['failed'] > 0
+            and not self.request.is_eager and self.request.retries < self.max_retries):
         raise self.retry(
             exc=RuntimeError(
-                f"All {total_failed} vendor emails failed for org {org_id}"
+                f"All {state['failed']} vendor emails failed for org {org_id}"
             ),
             countdown=60 * (self.request.retries + 1),
         )
+
+    finish()
 
 
 def _build_email_body(vendor, document_list: str, upload_link: str) -> str:

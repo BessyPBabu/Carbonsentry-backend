@@ -6,6 +6,7 @@ from django.http import Http404
 from django.utils import timezone
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -132,8 +133,25 @@ class DocumentValidationViewSet(viewsets.ReadOnlyModelViewSet):
             return Response({"error": "Failed to fetch recent validations"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
+class RiskProfilePagination(PageNumberPagination):
+    page_size = 10
+    page_size_query_param = "page_size"
+    max_page_size = 200
+
+    def paginate_queryset(self, queryset, request, view=None):
+        average = queryset.aggregate(avg=Avg("risk_score"))["avg"]
+        self.average_risk_score = None if average is None else round(float(average), 2)
+        return super().paginate_queryset(queryset, request, view)
+
+    def get_paginated_response(self, data):
+        response = super().get_paginated_response(data)
+        response.data["average_risk_score"] = self.average_risk_score
+        return response
+
+
 class VendorRiskProfileViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = VendorRiskProfileSerializer
+    pagination_class = RiskProfilePagination
     permission_classes = [IsAuthenticated, IsViewerReadOnly]
 
     def get_permissions(self):
@@ -383,6 +401,10 @@ class IndustryEmissionThresholdListView(APIView):
         try:
             thresholds = (
                 IndustryEmissionThreshold.objects
+                .filter(
+                    Q(industry__organization__isnull=True)
+                    | Q(industry__organization=request.user.organization)
+                )
                 .select_related('industry')
                 .order_by('industry__name')
             )

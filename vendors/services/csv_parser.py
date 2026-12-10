@@ -1,4 +1,5 @@
 import csv
+import io
 import logging
 from typing import Dict, Iterator, Tuple
 
@@ -23,22 +24,42 @@ def parse_csv(file) -> Iterator[Tuple[int, Dict[str, str]]]:
     logger.info("Starting CSV parsing")
 
     try:
-        content = file.read().decode("utf-8").splitlines()
+        content = file.read().decode("utf-8-sig")
     except UnicodeDecodeError:
         logger.error("CSV decoding failed: not UTF-8 encoded")
         raise CsvParsingError("CSV file must be UTF-8 encoded")
+    except Exception:
+        logger.exception("CSV file could not be read")
+        raise CsvParsingError("CSV file could not be read")
 
-    if not content:
+    if not content.strip():
         logger.error("CSV file is empty")
         raise CsvParsingError("CSV file is empty")
 
-    reader = csv.DictReader(content)
+    if "\x00" in content:
+        raise CsvParsingError("CSV file contains invalid (NUL) characters")
 
-    if not reader.fieldnames:
+    try:
+        reader = csv.DictReader(io.StringIO(content, newline=""))
+        fieldnames = reader.fieldnames
+        records = []
+        for record in reader:
+            records.append(record)
+            if len(records) > MAX_ROWS:
+                logger.error(
+                    "CSV exceeds maximum row limit",
+                    extra={"max_rows": MAX_ROWS},
+                )
+                raise CsvParsingError(f"CSV file exceeds maximum of {MAX_ROWS} rows")
+    except csv.Error as exc:
+        logger.warning("CSV could not be parsed: %s", exc)
+        raise CsvParsingError(f"CSV file could not be parsed: {exc}")
+
+    if not fieldnames:
         logger.error("CSV has no headers")
         raise CsvParsingError("CSV file must contain headers")
 
-    headers = {h.strip().lower() for h in reader.fieldnames}
+    headers = {h.strip().lower() for h in fieldnames}
 
     logger.debug(
         "CSV headers detected",
@@ -57,17 +78,9 @@ def parse_csv(file) -> Iterator[Tuple[int, Dict[str, str]]]:
 
     logger.info("CSV header validation successful")
 
-    row_count = 0
+    data_rows = 0
 
-    for index, row in enumerate(reader, start=2):
-        row_count += 1
-        if row_count > MAX_ROWS:
-            logger.error(
-                "CSV exceeds maximum row limit",
-                extra={"max_rows": MAX_ROWS},
-            )
-            raise CsvParsingError(f"CSV file exceeds maximum of {MAX_ROWS} rows")
-
+    for index, row in enumerate(records, start=2):
         normalized_row = {}
 
         for key, value in row.items():
@@ -86,6 +99,10 @@ def parse_csv(file) -> Iterator[Tuple[int, Dict[str, str]]]:
             )
             continue
 
+        data_rows += 1
         yield index, normalized_row
+
+    if not data_rows:
+        raise CsvParsingError("CSV file contains no data rows")
 
     logger.info("CSV parsing completed successfully")

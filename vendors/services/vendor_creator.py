@@ -1,5 +1,6 @@
 import logging
 from django.db import transaction
+from django.db.models import Q
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from vendors.models import Vendor, Document, IndustryRequiredDocument
 from vendors.utils.validators import (
@@ -9,6 +10,15 @@ from vendors.utils.validators import (
 )
 
 logger = logging.getLogger("vendors.vendor_creator")
+
+
+def required_documents_for(organization, industry_ids):
+    """Required-document mappings, limited to document types the org may see."""
+    return IndustryRequiredDocument.objects.filter(
+        Q(document_type__organization__isnull=True)
+        | Q(document_type__organization=organization),
+        industry_id__in=industry_ids,
+    )
 
 
 class VendorCreationError(Exception):
@@ -37,9 +47,7 @@ class VendorCreatorService:
                 contact_email=contact_email,
             )
             
-            required_docs = IndustryRequiredDocument.objects.filter(
-                industry=vendor.industry
-            )
+            required_docs = required_documents_for(organization, [vendor.industry_id])
 
             documents = []
             for req in required_docs:

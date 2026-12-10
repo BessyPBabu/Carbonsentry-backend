@@ -24,7 +24,7 @@ class IndustryListCreateView(APIView):
         return [IsAuthenticated(), IsViewerReadOnly()]
 
     def get(self, request):
-        industries = Industry.objects.all().order_by("name")
+        industries = Industry.objects.visible_to(request.user.organization).order_by("name")
         return Response(IndustrySerializer(industries, many=True).data)
 
     def post(self, request):
@@ -43,7 +43,7 @@ class DocumentTypeListCreateView(APIView):
         return [IsAuthenticated(), IsViewerReadOnly()]
 
     def get(self, request):
-        docs = DocumentType.objects.all().order_by("name")
+        docs = DocumentType.objects.visible_to(request.user.organization).order_by("name")
         return Response(DocumentTypeSerializer(docs, many=True).data)
 
     def post(self, request):
@@ -62,8 +62,13 @@ class IndustryRequiredDocumentListCreateView(APIView):
         return [IsAuthenticated(), IsViewerReadOnly()]
 
     def get(self, request):
+        org = request.user.organization
         mappings = (
             IndustryRequiredDocument.objects
+            .filter(
+                industry__in=Industry.objects.visible_to(org),
+                document_type__in=DocumentType.objects.visible_to(org),
+            )
             .select_related("industry", "document_type")
             .order_by("industry__name")
         )

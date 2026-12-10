@@ -11,4 +11,6 @@ class IndustrySerializer(serializers.ModelSerializer):
         value = value.strip()
         if not value:
             raise serializers.ValidationError("Industry name cannot be empty")
+        if Industry.objects.filter(organization__isnull=True, name__iexact=value).exists():
+            raise serializers.ValidationError("Industry with this name already exists")
         return value

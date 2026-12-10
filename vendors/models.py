@@ -3,18 +3,46 @@ from django.db import models
 from django.utils import timezone
 
 
+class OrgScopedConfigQuerySet(models.QuerySet):
+    def visible_to(self, organization):
+        """Global rows (organization is null) plus the organization's own."""
+        return self.filter(
+            models.Q(organization__isnull=True) | models.Q(organization=organization)
+        )
+
+
 class Industry(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    organization = models.ForeignKey(
+        "accounts.Organization",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="industries",
+    )
     name = models.CharField(
         max_length=255,
-        unique=True,
         db_index=True,
     )
     description = models.TextField(blank=True)
 
+    objects = OrgScopedConfigQuerySet.as_manager()
+
     class Meta:
         db_table = "industries"
         ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["name"],
+                condition=models.Q(organization__isnull=True),
+                name="uniq_global_industry_name",
+            ),
+            models.UniqueConstraint(
+                fields=["organization", "name"],
+                condition=models.Q(organization__isnull=False),
+                name="uniq_org_industry_name",
+            ),
+        ]
 
     def save(self, *args, **kwargs):
         if self.name:
@@ -27,11 +55,20 @@ class Industry(models.Model):
 
 class DocumentType(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    organization = models.ForeignKey(
+        "accounts.Organization",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="document_types",
+    )
     name = models.CharField(
         max_length=255,
         db_index=True,
     )
     description = models.TextField(blank=True)
+
+    objects = OrgScopedConfigQuerySet.as_manager()
 
     class Meta:
         db_table = "document_types"
@@ -216,6 +253,8 @@ class EmailCampaign(models.Model):
 
     subject = models.CharField(max_length=255)
     body_template = models.TextField()
+    # Queued email job; lets a redelivered task see whom it has already emailed
+    job_id = models.UUIDField(null=True, blank=True, db_index=True)
 
     created_at = models.DateTimeField(auto_now_add=True)
 
