@@ -1,4 +1,5 @@
 import logging
+import uuid
 
 from django.conf import settings
 from django.core.paginator import Paginator, EmptyPage
@@ -43,16 +44,33 @@ class DocumentListView(APIView):
                 .prefetch_related('validation', 'validation__metadata')
             )
 
+            errors = {}
             status_filter = request.query_params.get('status', '').strip()
-            if status_filter:
-                documents = documents.filter(status=status_filter)
+            if status_filter and status_filter not in dict(Document.STATUS_CHOICES):
+                errors['status'] = ['Invalid status']
 
             vendor_filter = request.query_params.get('vendor', '').strip()
             if vendor_filter:
                 try:
-                    documents = documents.filter(vendor_id=vendor_filter)
-                except Exception:
-                    pass
+                    vendor_filter = uuid.UUID(vendor_filter)
+                except ValueError:
+                    errors['vendor'] = ['Must be a valid UUID']
+
+            try:
+                page_size = int(request.query_params.get('page_size', 50))
+            except (ValueError, TypeError):
+                page_size = 0
+            if not 1 <= page_size <= 200:
+                errors['page_size'] = ['Must be a whole number from 1 to 200']
+
+            if errors:
+                return Response(errors, status=status.HTTP_400_BAD_REQUEST)
+
+            if status_filter:
+                documents = documents.filter(status=status_filter)
+
+            if vendor_filter:
+                documents = documents.filter(vendor_id=vendor_filter)
 
             search = request.query_params.get('search', '').strip()
             if search:
@@ -68,7 +86,6 @@ class DocumentListView(APIView):
             except (ValueError, TypeError):
                 page_number = 1
 
-            page_size = int(request.query_params.get('page_size', 50))
             paginator = Paginator(documents, page_size)
             try:
                 page_obj = paginator.get_page(page_number)

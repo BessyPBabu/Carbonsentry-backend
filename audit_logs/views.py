@@ -1,14 +1,20 @@
 import csv
 import logging
+import uuid
 
+from django.db.models import Q
 from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from accounts.permissions import IsAdminOrOfficer
+from ai_validation.models import DocumentValidation, ManualReviewQueue
+from communication.models import ChatToken, Message
+from vendors.models import Document, Vendor
 from .models import AuditLog
 from .serializers import AuditLogSerializer
 
@@ -51,13 +57,48 @@ class AuditLogViewSet(viewsets.ReadOnlyModelViewSet):
             if date_to:
                 qs = qs.filter(created_at__date__lte=date_to)
 
+            vendor_id = self.request.query_params.get("vendor")
+            if vendor_id:
+                qs = self._for_vendor(qs, vendor_id)
+
             return qs.order_by("-created_at")
 
+        except ValidationError:
+            raise
         except Exception:
             logger.exception(
                 "get_queryset: error for user %s", self.request.user.id
             )
             return AuditLog.objects.none()
+
+    def _for_vendor(self, qs, raw_id):
+        """History of one vendor of the user's organization."""
+        try:
+            vendor_id = uuid.UUID(raw_id)
+        except ValueError:
+            raise ValidationError({"vendor": ["Must be a valid UUID"]})
+
+        vendor = Vendor.objects.filter(
+            id=vendor_id, organization=self.request.user.organization
+        ).first()
+        # A deleted or foreign vendor has no visible history.
+        if vendor is None:
+            return qs.none()
+
+        related = [vendor.id]
+        for records in (
+            Document.objects.filter(vendor=vendor),
+            DocumentValidation.objects.filter(document__vendor=vendor),
+            ManualReviewQueue.objects.filter(document_validation__document__vendor=vendor),
+            Message.objects.filter(vendor=vendor),
+            ChatToken.objects.filter(vendor=vendor),
+        ):
+            related.extend(records.values_list("id", flat=True))
+
+        return qs.filter(
+            Q(entity_id__in=[str(i) for i in related])
+            | Q(details__vendor_id=str(vendor.id))
+        )
 
     @action(detail=False, methods=["get"])
     def export_csv(self, request):
@@ -92,6 +133,8 @@ class AuditLogViewSet(viewsets.ReadOnlyModelViewSet):
             )
             return response
 
+        except ValidationError:
+            raise
         except Exception:
             logger.exception(
                 "export_csv: failed for user %s", request.user.id

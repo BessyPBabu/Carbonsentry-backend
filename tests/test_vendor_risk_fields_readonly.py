@@ -25,14 +25,16 @@ def vendor(verified_org, industry):
 @pytest.mark.django_db
 class TestVendorRiskFieldsNotWritable:
 
-    @pytest.mark.parametrize("method", ["patch", "put"])
-    def test_update_methods_not_allowed(self, officer_client, vendor, method):
+    @pytest.mark.parametrize("method, expected", [("patch", 200), ("put", 405)])
+    def test_officer_update_cannot_change_risk_fields(
+        self, officer_client, vendor, method, expected
+    ):
         res = getattr(officer_client, method)(
             vendor_detail_url(vendor.id),
             {"risk_level": "low", "compliance_status": "compliant"},
             format="json",
         )
-        assert res.status_code == 405
+        assert res.status_code == expected
         vendor.refresh_from_db()
         assert vendor.risk_level == "unknown"
         assert vendor.compliance_status == "pending"
@@ -41,7 +43,7 @@ class TestVendorRiskFieldsNotWritable:
         res = admin_client.patch(
             vendor_detail_url(vendor.id), {"risk_level": "low"}, format="json"
         )
-        assert res.status_code == 405
+        assert res.status_code == 403
         vendor.refresh_from_db()
         assert vendor.risk_level == "unknown"
 

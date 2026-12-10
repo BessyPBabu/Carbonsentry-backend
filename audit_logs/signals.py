@@ -12,25 +12,34 @@ def _safe_connect():
         from vendors.models import Vendor, Document
         from ai_validation.models import DocumentValidation, ManualReviewQueue
 
-        @receiver(post_save, sender=Vendor)
+        @receiver(post_save, sender=Vendor, weak=False)
         def on_vendor_save(sender, instance, created, **kwargs):
-            # risk_calculator saves only risk_level + compliance_status — don't log those
+            # risk_calculator saves only risk_level + compliance_status, and upload
+            # links only the token fields — don't log those
             update_fields = set(kwargs.get('update_fields') or [])
-            system_only = {'risk_level', 'compliance_status', 'last_updated'}
+            system_only = {
+                'risk_level', 'compliance_status', 'last_updated',
+                'upload_token', 'upload_token_expires_at',
+            }
             if not created and update_fields and update_fields.issubset(system_only):
                 return
+            details = {'name': instance.name, 'industry': str(instance.industry)}
+            changed = getattr(instance, '_audit_changed_fields', None)
+            if changed:
+                details['changed_fields'] = changed
             try:
                 log_action(
                     action='vendor_created' if created else 'vendor_updated',
                     entity_type='Vendor',
                     entity_id=str(instance.id),
                     organization=instance.organization,
-                    details={'name': instance.name, 'industry': str(instance.industry)},
+                    actor=getattr(instance, '_audit_actor', None),
+                    details=details,
                 )
             except Exception:
                 logger.exception("on_vendor_save: error for vendor=%s", instance.id)
 
-        @receiver(post_delete, sender=Vendor)
+        @receiver(post_delete, sender=Vendor, weak=False)
         def on_vendor_delete(sender, instance, **kwargs):
             try:
                 log_action(
@@ -43,7 +52,7 @@ def _safe_connect():
             except Exception:
                 logger.exception("on_vendor_delete: error for vendor=%s", instance.id)
 
-        @receiver(post_save, sender=Document)
+        @receiver(post_save, sender=Document, weak=False)
         def on_document_save(sender, instance, created, **kwargs):
             if not created:
                 return
@@ -62,7 +71,7 @@ def _safe_connect():
             except Exception:
                 logger.exception("on_document_save: error for document=%s", instance.id)
 
-        @receiver(post_save, sender=DocumentValidation)
+        @receiver(post_save, sender=DocumentValidation, weak=False)
         def on_validation_save(sender, instance, created, **kwargs):
             try:
                 if created:
@@ -86,7 +95,7 @@ def _safe_connect():
             except Exception:
                 logger.exception("on_validation_save: error for validation=%s", instance.id)
 
-        @receiver(post_save, sender=ManualReviewQueue)
+        @receiver(post_save, sender=ManualReviewQueue, weak=False)
         def on_review_save(sender, instance, created, **kwargs):
             if instance.status != 'resolved':
                 return

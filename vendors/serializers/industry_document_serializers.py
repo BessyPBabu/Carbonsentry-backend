@@ -1,10 +1,17 @@
 from rest_framework import serializers
-from vendors.models import IndustryRequiredDocument
+from vendors.models import DocumentType, Industry, IndustryRequiredDocument
 
 
 class IndustryRequiredDocumentSerializer(serializers.ModelSerializer):
     industry_name = serializers.CharField(source="industry.name", read_only=True)
     document_name = serializers.CharField(source="document_type.name", read_only=True)
+    # Mappings are created by platform staff for global rows only.
+    industry = serializers.PrimaryKeyRelatedField(
+        queryset=Industry.objects.filter(organization__isnull=True)
+    )
+    document_type = serializers.PrimaryKeyRelatedField(
+        queryset=DocumentType.objects.filter(organization__isnull=True)
+    )
 
     class Meta:
         model = IndustryRequiredDocument

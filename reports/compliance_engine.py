@@ -1,6 +1,6 @@
 import logging
 from datetime import date
-from django.db.models import Avg
+from django.db.models import Avg, F
 
 from reports.schema import VendorComplianceReport
 
@@ -87,15 +87,18 @@ def _industry_key(industry_name: str) -> str:
     return (industry_name or '').lower().strip()
 
 
-def _get_threshold(industry_name: str) -> dict:
+def _get_threshold(industry_name: str, organization=None) -> dict:
     from ai_validation.constants import DEFAULT_THRESHOLDS
     from ai_validation.models import IndustryEmissionThreshold
     from vendors.models import Industry
 
     try:
-        industry_obj = Industry.objects.filter(
-            name__iexact=(industry_name or '').strip()
-        ).first()
+        industry_obj = (
+            Industry.objects.visible_to(organization)
+            .filter(name__iexact=(industry_name or '').strip())
+            .order_by(F('organization').asc(nulls_last=True))
+            .first()
+        )
         if industry_obj:
             t = IndustryEmissionThreshold.objects.filter(industry=industry_obj).first()
             if t:
@@ -128,8 +131,8 @@ def _reasonable_assurance(confidence: float) -> bool:
     return confidence >= 75.0
 
 
-def _emission_band(co2: float, industry: str) -> str:
-    t = _get_threshold(industry)
+def _emission_band(co2: float, industry: str, organization=None) -> str:
+    t = _get_threshold(industry, organization)
     if co2 <= 0:
         return 'unknown'
     if co2 < t['low']:
@@ -221,11 +224,13 @@ def generate_vendor_compliance_report(
 
     if date_from is not None or date_to is not None:
         reported_co2 = extracted_total
-        exceeds      = _first_number(extracted_total) > _get_threshold(industry_name)['high']
+        exceeds      = _first_number(extracted_total) > _get_threshold(industry_name, organization)['high']
 
     total_co2       = _first_number(reported_co2)
     reported_total  = _first_number(reported_co2, extracted_total)
-    emission_band   = _emission_band(_first_number(extracted_total, reported_co2), industry_name)
+    emission_band   = _emission_band(
+        _first_number(extracted_total, reported_co2), industry_name, organization,
+    )
 
     # ── 4. Regulatory risk exposure ───────────────────────────────────────────
     exposure = _build_exposure(
@@ -240,7 +245,7 @@ def generate_vendor_compliance_report(
     reduction_roadmap = None
     carbon_credit_guidance = None
     if emission_band in ('high', 'critical') or exceeds:
-        reduction_roadmap      = _build_reduction_roadmap(reported_total, industry_name)
+        reduction_roadmap      = _build_reduction_roadmap(reported_total, industry_name, organization)
         carbon_credit_guidance = _build_carbon_credit_guidance(reported_total)
 
     # ── 7. Vendor retention recommendation ───────────────────────────────────
@@ -299,7 +304,7 @@ def generate_vendor_compliance_report(
             'risk_score':          round(risk_score, 1) if risk_score is not None else None,
             'risk_level':          risk_level,
             'exceeds_threshold':   exceeds,
-            'industry_thresholds': _get_threshold(industry_name),
+            'industry_thresholds': _get_threshold(industry_name, organization),
         },
         'regulatory_risk_exposure':  exposure,
         'compliance_gap_analysis':   gaps,
@@ -467,8 +472,8 @@ def _build_gaps(doc_counts, avg_confidence, ra_met, total_co2, exceeds) -> list:
     return gaps
 
 
-def _build_reduction_roadmap(total_co2: float, industry: str) -> dict:
-    t              = _get_threshold(industry)
+def _build_reduction_roadmap(total_co2: float, industry: str, organization=None) -> dict:
+    t              = _get_threshold(industry, organization)
     target_co2     = t['low'] * 0.75  # aim for 75% of the low threshold
     reduction_needed = max(0, total_co2 - target_co2)
     reduction_pct  = round((reduction_needed / total_co2) * 100, 1) if total_co2 > 0 else 0

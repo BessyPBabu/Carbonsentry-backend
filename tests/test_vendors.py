@@ -488,7 +488,7 @@ class TestVendorDocumentListView:
 @pytest.mark.django_db
 class TestVendorSendEmailsView:
 
-    @patch("vendors.services.email_campaign_service.EmailCampaignService.run")
+    @patch("vendors.services.email_tasks.send_bulk_vendor_emails_task.delay")
     def test_officer_can_send_emails(self, mock_run, officer_client, vendor, document):
         res = officer_client.post(VENDOR_EMAIL_URL, {"vendor_ids": [str(vendor.id)]}, format="json")
         assert res.status_code == 200
