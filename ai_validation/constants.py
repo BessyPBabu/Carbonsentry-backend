@@ -1,6 +1,8 @@
 MIN_AUTO_APPROVE_CONFIDENCE = 50.0
 MIN_EXTRACTION_CONFIDENCE = 35.0
 MAX_RETRY_ATTEMPTS = 2
+# "processing" for longer than the hard time limit plus retry countdowns means a lost task
+STALE_PROCESSING_SECONDS = 600
 
 # Celery task wall-clock limits (seconds)
 TASK_SOFT_TIME_LIMIT = 180

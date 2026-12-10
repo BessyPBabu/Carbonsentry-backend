@@ -329,6 +329,10 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'vendors.tasks.send_document_expiry_reminders',
         'schedule': crontab(hour=3, minute=30),
     },
+    'recover-stuck-validations': {
+        'task': 'ai_validation.tasks.recover_stuck_validations',
+        'schedule': crontab(minute='*/5'),
+    },
 }
 DOCUMENT_EXPIRY_REMINDER_DAYS = int(os.getenv('DOCUMENT_EXPIRY_REMINDER_DAYS', 30))
 CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True

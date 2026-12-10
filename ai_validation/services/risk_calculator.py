@@ -99,6 +99,9 @@ class RiskCalculator:
         ):
             compliance_status = 'non_compliant'
 
+        if compliance_status == 'compliant' and self._mandatory_pending(vendor):
+            compliance_status = 'pending'
+
         vendor.compliance_status = compliance_status
 
         try:
@@ -114,6 +117,16 @@ class RiskCalculator:
             vendor.id, risk_level, compliance_status, risk_score, total_emissions,
         )
         return risk_profile
+
+    def _mandatory_pending(self, vendor):
+        from vendors.services.vendor_creator import required_documents_for
+
+        mandatory = required_documents_for(
+            vendor.organization, [vendor.industry_id]
+        ).filter(mandatory=True)
+        return vendor.documents.filter(
+            status='pending', document_type_id__in=mandatory.values('document_type_id'),
+        ).exists()
 
     def _get_threshold(self, industry):
         try:

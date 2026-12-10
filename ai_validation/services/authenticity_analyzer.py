@@ -32,7 +32,7 @@ class AuthenticityAnalyzer:
             logger.warning(
                 "authenticity_analyzer: image decode failed validation=%s — %s", validation.id, exc
             )
-            return True, self._default(), None
+            return False, None, f"image_decode_failed:{exc}"
 
         ok, output, err = self.client.call_structured(
             prompt=AUTHENTICITY_PROMPT,
@@ -48,7 +48,7 @@ class AuthenticityAnalyzer:
             logger.warning(
                 "authenticity_analyzer: gemini failed validation=%s — %s", validation.id, err
             )
-            return True, self._default(), None
+            return False, None, err or "empty_response"
 
         result = {
             "score": float(output.score),
@@ -76,10 +76,3 @@ class AuthenticityAnalyzer:
             logger.error(
                 "authenticity_analyzer: audit log failed validation=%s — %s", validation.id, exc
             )
-
-    def _default(self) -> dict:
-        return {
-            "score": 70.0,
-            "indicators": ["api_unavailable_defaulted"],
-            "red_flags": [],
-        }

@@ -7,11 +7,15 @@ import subprocess
 
 from PIL import Image
 from pdf2image import convert_from_path
+from pdf2image.exceptions import PDFInfoNotInstalledError
 
 logger = logging.getLogger(__name__)
 
 MAX_SIZE_BYTES = 4 * 1024 * 1024
 MAX_DIM = 1024
+TEXT_PAGES = 10
+MAX_TEXT_CHARS = 8000
+TEXT_TIMEOUT = 15
 
 _poppler_checked = False
 
@@ -27,6 +31,29 @@ def _check_poppler_once():
         logger.warning("document_preprocessor: poppler not found — PDF processing will fail")
     except subprocess.TimeoutExpired:
         logger.warning("document_preprocessor: poppler version check timed out")
+
+
+def extract_pdf_text(file_path: str) -> str:
+    """Text layer of the first pages; "" for scans, non-PDFs and any failure."""
+    if not file_path.lower().endswith(".pdf"):
+        return ""
+    try:
+        done = subprocess.run(
+            ["pdftotext", "-f", "1", "-l", str(TEXT_PAGES), "-enc", "UTF-8", file_path, "-"],
+            capture_output=True, check=True, timeout=TEXT_TIMEOUT,
+        )
+        return done.stdout.decode("utf-8", "replace").strip()[:MAX_TEXT_CHARS]
+    except Exception as exc:
+        logger.warning("document_preprocessor: text extraction failed %s — %s", file_path, exc)
+        return ""
+
+
+def _is_blank(img: Image.Image) -> bool:
+    # Transparent images are left alone: their background is not what getextrema sees
+    if "A" in img.getbands() or "transparency" in img.info:
+        return False
+    low, high = img.convert("L").getextrema()
+    return high - low <= 8
 
 
 class DocumentPreprocessor:
@@ -62,7 +89,12 @@ class DocumentPreprocessor:
             return self._encode(images[0])
         except Exception as exc:
             err = str(exc)
-            if "poppler" in err.lower() or "pdftoppm" in err.lower():
+            if "password" in err.lower():
+                return False, None, "pdf_encrypted"
+            if (
+                isinstance(exc, (PDFInfoNotInstalledError, FileNotFoundError))
+                or "poppler installed" in err.lower()
+            ):
                 return False, None, "poppler_not_installed"
             logger.error("document_preprocessor: pdf error %s — %s", file_path, err)
             return False, None, f"pdf_error:{err}"
@@ -78,6 +110,8 @@ class DocumentPreprocessor:
 
     def _encode(self, img: Image.Image) -> tuple[bool, str | None, str | None]:
         try:
+            if _is_blank(img):
+                return False, None, "blank_page"
             if img.mode != "RGB":
                 img = img.convert("RGB")
             if img.width > MAX_DIM or img.height > MAX_DIM:

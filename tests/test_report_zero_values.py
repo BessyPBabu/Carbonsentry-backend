@@ -40,14 +40,14 @@ class TestZeroIsARealValue:
             vendor=vendor, generated_by=officer_user, status="generated",
             data={"emission_verification": {"document_details": [
                 {"document_type": "Cert", "document_status": "valid", "confidence": 0.0,
-                 "co2_extracted": 0.0, "assurance_met": False},
+                 "co2_extracted": 0.0, "co2_unit": "tonnes", "assurance_met": False},
                 {"document_type": "Missing", "document_status": "valid", "confidence": None,
                  "co2_extracted": None, "assurance_met": False},
             ]}},
         )
         texts = _texts(PDFExporter()._build_body(report))
         assert "0.0%" in texts
-        assert "0.00" in texts
+        assert "0.00 tonnes" in texts
         assert texts.count("—") >= 2
 
     def test_engine_keeps_zero_confidence_and_zero_co2(self, verified_org):

@@ -1,16 +1,64 @@
 import logging
 import time
+from datetime import timedelta
 
 from celery import shared_task
 from celery.exceptions import SoftTimeLimitExceeded
 from django.apps import apps
+from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.utils import timezone
+
+from .constants import MAX_RETRY_ATTEMPTS, STALE_PROCESSING_SECONDS
 
 logger = logging.getLogger(__name__)
 
 _SOFT_LIMIT = 180
 _HARD_LIMIT = 220
+
+_TIMED_OUT_REASON = "timed_out;Validation took too long and did not finish"
+_SYSTEM_ERROR_REASON = "A system error occurred, validation did not finish"
+_STUCK_REASON = "Validation was interrupted and did not finish"
+
+
+def _recalculate_risk(document):
+    try:
+        from .services.risk_calculator import RiskCalculator
+        RiskCalculator().calculate(document.vendor)
+    except Exception:
+        logger.exception("validate_document_async: risk calc failed document=%s", document.id)
+
+
+def _mark_failed(document_id, file_name, reason, error_message, **filters) -> bool:
+    """Fail a run that could not finish and send it for review; the document keeps its status.
+
+    Raises StaleRun if the file was replaced.
+    """
+    from .services.run_guard import current_run
+
+    DocumentValidation = apps.get_model("ai_validation", "DocumentValidation")
+    ManualReviewQueue = apps.get_model("ai_validation", "ManualReviewQueue")
+
+    with current_run(document_id, file_name):
+        validation = DocumentValidation.objects.filter(document_id=document_id, **filters).first()
+        if validation is None:
+            return False
+        validation.status = "failed"
+        validation.error_message = error_message[:1000]
+        validation.requires_manual_review = True
+        validation.flagged_reason = reason
+        validation.completed_at = timezone.now()
+        validation.save(update_fields=[
+            "status", "error_message", "requires_manual_review", "flagged_reason",
+            "completed_at", "updated_at",
+        ])
+        if not ManualReviewQueue.objects.filter(
+            document_validation=validation, status__in=("pending", "in_progress"),
+        ).exists():
+            ManualReviewQueue.objects.create(
+                document_validation=validation, priority="high", reason=reason[:255],
+            )
+    return True
 
 
 @shared_task(
@@ -27,6 +75,7 @@ def validate_document_async(self, document_id: str, file_name: str | None = None
         validation_duration,
     )
 
+    from .services.errors import AIServiceError
     from .services.reset import reset_validation
     from .services.run_guard import StaleRun, current_run
 
@@ -88,13 +137,6 @@ def validate_document_async(self, document_id: str, file_name: str | None = None
     validation.run_file_name = run_file_name
     superseded = {"success": False, "error": "superseded", "document_id": str(document_id)}
 
-    def recalculate_risk():
-        try:
-            from .services.risk_calculator import RiskCalculator
-            RiskCalculator().calculate(document.vendor)
-        except Exception:
-            logger.exception("validate_document_async: risk calc failed document=%s", document_id)
-
     # ── Run validation pipeline ──────────────────────────────────────────────
     active_validations.inc()
     t0 = time.monotonic()
@@ -115,17 +157,15 @@ def validate_document_async(self, document_id: str, file_name: str | None = None
             document_id, elapsed,
         )
         try:
-            with current_run(document_id, run_file_name):
-                v = DocumentValidation.objects.filter(document_id=document_id).first()
-                if v and v.status == "processing":
-                    v.status = "failed"
-                    v.error_message = f"soft_time_limit_exceeded_after_{elapsed}s"
-                    v.requires_manual_review = True
-                    v.flagged_reason = "timed_out"
-                    v.save(update_fields=["status", "error_message", "requires_manual_review", "flagged_reason"])
-            recalculate_risk()
-        except Exception:
+            _mark_failed(
+                document_id, run_file_name, _TIMED_OUT_REASON,
+                f"soft_time_limit_exceeded_after_{elapsed}s", status="processing",
+            )
+            _recalculate_risk(document)
+        except StaleRun:
             pass
+        except Exception:
+            logger.exception("validate_document_async: could not mark timeout document=%s", document_id)
         try:
             active_validations.dec()
         except Exception:
@@ -139,24 +179,34 @@ def validate_document_async(self, document_id: str, file_name: str | None = None
 
     except Exception as exc:
         elapsed = round(time.monotonic() - t0, 2)
-        logger.exception(
-            "validate_document_async: unhandled error document=%s elapsed=%.2fs — %s",
-            document_id, elapsed, exc,
+        ai_outage = isinstance(exc, AIServiceError)
+        logger.error(
+            "validate_document_async: %s document=%s elapsed=%.2fs — %s",
+            "AI service failure" if ai_outage else "unhandled error",
+            document_id, elapsed, exc, exc_info=not ai_outage,
+        )
+        # Sync mode (no Redis) never runs a retry, so its first attempt is the last
+        final = self.request.retries >= self.max_retries or (
+            self.request.is_eager and not getattr(settings, "CELERY_BROKER_URL", None)
         )
         stale = False
         try:
-            with current_run(document_id, run_file_name):
-                v = DocumentValidation.objects.filter(document_id=document_id).first()
-                if v:
-                    v.status = "failed"
-                    v.error_message = str(exc)[:1000]
-                    v.retry_count = (v.retry_count or 0) + 1
-                    v.save(update_fields=["status", "error_message", "retry_count"])
-            recalculate_risk()
+            if final:
+                _mark_failed(
+                    document_id, run_file_name,
+                    exc.reason if ai_outage else _SYSTEM_ERROR_REASON, str(exc),
+                )
+                _recalculate_risk(document)
+            else:
+                # Stays "processing" so it reads as in progress until the retry
+                with current_run(document_id, run_file_name):
+                    DocumentValidation.objects.filter(
+                        document_id=document_id, status="processing",
+                    ).update(error_message=str(exc)[:1000], updated_at=timezone.now())
         except StaleRun:
             stale = True
         except Exception:
-            pass
+            logger.exception("validate_document_async: could not record failure document=%s", document_id)
         try:
             active_validations.dec()
         except Exception:
@@ -168,6 +218,8 @@ def validate_document_async(self, document_id: str, file_name: str | None = None
             pass
         if stale:
             return superseded
+        if final and ai_outage:
+            return {"success": False, "error": "ai_service_unavailable", "document_id": str(document_id)}
         raise self.retry(
             exc=exc, countdown=30 * (self.request.retries + 1),
             kwargs={"file_name": run_file_name},
@@ -217,3 +269,50 @@ def validate_document_async(self, document_id: str, file_name: str | None = None
         "requires_review": validation.requires_manual_review,
         "elapsed_s": elapsed,
     }
+
+
+@shared_task
+def recover_stuck_validations():
+    """Requeue or fail validations left in "processing" by a worker that died."""
+    from .services.run_guard import StaleRun, current_run
+
+    DocumentValidation = apps.get_model("ai_validation", "DocumentValidation")
+    cutoff = timezone.now() - timedelta(seconds=STALE_PROCESSING_SECONDS)
+    stale = {"status": "processing", "updated_at__lt": cutoff}
+    requeued = failed = 0
+
+    stuck = DocumentValidation.objects.filter(**stale).select_related("document__vendor")
+    for validation in stuck:
+        document = validation.document
+        file_name = document.file.name or ""
+        filters = stale
+        try:
+            if file_name and validation.retry_count < MAX_RETRY_ATTEMPTS:
+                with current_run(document.id, file_name):
+                    # Left "processing" the task would refuse it as already running
+                    claimed = DocumentValidation.objects.filter(pk=validation.pk, **stale).update(
+                        status="pending", updated_at=timezone.now(),
+                    )
+                if not claimed:
+                    continue
+                try:
+                    validate_document_async.delay(str(document.id), file_name=file_name)
+                    requeued += 1
+                    continue
+                except Exception:
+                    logger.exception(
+                        "recover_stuck_validations: could not queue document=%s", document.id
+                    )
+                    filters = {"status": "pending"}
+
+            if _mark_failed(
+                document.id, file_name, _STUCK_REASON, "stuck_in_processing", **filters
+            ):
+                _recalculate_risk(document)
+                failed += 1
+        except StaleRun:
+            logger.info("recover_stuck_validations: file replaced document=%s", document.id)
+        except Exception:
+            logger.exception("recover_stuck_validations: failed for document=%s", document.id)
+
+    return {"requeued": requeued, "failed": failed}

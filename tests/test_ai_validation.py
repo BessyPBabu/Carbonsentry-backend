@@ -474,7 +474,7 @@ class TestValidationOrchestrator:
         MockPrep.return_value.process.return_value = (True, "base64img", None)
         MockRel.return_value.classify.return_value = (True, {
             "is_relevant": True,
-            "document_type": "Carbon Credit Certificate",
+            "document_type": "Emission Report",
             "confidence": 95.0,
             "indicators": ["CO2 value in tonnes", "ISO 14064 logo", "cert number present"],
         }, None)
@@ -1360,19 +1360,20 @@ class TestManualReviewQueueViewSet:
     def test_viewer_cannot_retrieve_review(self, viewer_client, review_item):
         assert viewer_client.get(f"{REVIEW_URL}{review_item.id}/").status_code == 403
 
-    def test_admin_and_officer_can_retrieve_review(self, admin_client, officer_client, review_item):
-        assert admin_client.get(f"{REVIEW_URL}{review_item.id}/").status_code == 200
+    def test_only_officer_can_retrieve_review(self, admin_client, officer_client, review_item):
+        assert admin_client.get(REVIEW_URL).status_code == 403
+        assert admin_client.get(f"{REVIEW_URL}{review_item.id}/").status_code == 403
         assert officer_client.get(f"{REVIEW_URL}{review_item.id}/").status_code == 200
 
-    def test_admin_list_excludes_other_org_reviews(self, admin_client, review_item, org_b_validations):
-        res = admin_client.get(REVIEW_URL)
+    def test_officer_list_excludes_other_org_reviews(self, officer_client, review_item, org_b_validations):
+        res = officer_client.get(REVIEW_URL)
         assert res.status_code == 200
         results = res.data.get("results", res.data)
         assert [str(r["id"]) for r in results] == [str(review_item.id)]
 
-    def test_other_org_review_is_not_retrievable(self, admin_client, org_b_validations):
+    def test_other_org_review_is_not_retrievable(self, officer_client, org_b_validations):
         other = ManualReviewQueue.objects.get(reason="B only")
-        assert admin_client.get(f"{REVIEW_URL}{other.id}/").status_code == 404
+        assert officer_client.get(f"{REVIEW_URL}{other.id}/").status_code == 404
 
     def test_response_includes_validation_data(self, officer_client, review_item):
         res = officer_client.get(REVIEW_URL)

@@ -418,13 +418,14 @@ class PDFExporter:
         doc_details = ev.get('document_details', [])
         if doc_details:
             elements += self._section_heading("Document Detail")
-            headers = ["Document Type", "Status", "Confidence", "CO2 (tonnes)", "Assurance"]
+            headers = ["Document Type", "Status", "Confidence", "CO2", "Assurance"]
             rows    = [
                 [
                     d.get('document_type', '—'),
                     d.get('document_status', '—'),
                     f"{d['confidence']:.1f}%" if d.get('confidence') is not None else '—',
-                    f"{d['co2_extracted']:,.2f}" if d.get('co2_extracted') is not None else '—',
+                    f"{d['co2_extracted']:,.2f} {d.get('co2_unit') or 'unit unknown'}"
+                    if d.get('co2_extracted') is not None else '—',
                     "Met" if d.get('assurance_met') else "Not met",
                 ]
                 for d in doc_details

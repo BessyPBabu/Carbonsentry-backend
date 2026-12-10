@@ -1,4 +1,5 @@
 import json
+import math
 import re
 import logging
 from datetime import datetime, date, timedelta
@@ -64,12 +65,21 @@ class DataValidator:
         date_str = str(date_str).strip()
 
         parsed = None
-        for fmt in ('%Y-%m-%d', '%d-%m-%Y', '%m/%d/%Y', '%d/%m/%Y', '%Y/%m/%d'):
+        for fmt in (
+            '%Y-%m-%d', '%d-%m-%Y', '%m/%d/%Y', '%d/%m/%Y', '%Y/%m/%d',
+            '%d.%m.%Y', '%d %B %Y', '%d %b %Y', '%B %d, %Y', '%b %d, %Y',
+        ):
             try:
                 parsed = datetime.strptime(date_str, fmt).date()
                 break
             except ValueError:
                 continue
+
+        if parsed is None and re.match(r'\d{4}-\d{2}-\d{2}[T ]\d', date_str):
+            try:
+                parsed = datetime.fromisoformat(date_str).date()
+            except ValueError:
+                pass
 
         if parsed is None:
             logger.warning("validate_date: cannot parse '%s'", date_str)
@@ -103,6 +113,10 @@ class DataValidator:
         except (TypeError, ValueError) as e:
             logger.warning("validate_co2_value: cannot convert '%s' — %s", value, e)
             return False, f"Invalid CO2 value '{value}': {e}"
+
+        if not math.isfinite(value_float):
+            logger.warning("validate_co2_value: not a finite number '%s'", value)
+            return False, "CO2 value is not a number"
 
         if value_float < 0:
             logger.warning("validate_co2_value: negative value %s", value_float)

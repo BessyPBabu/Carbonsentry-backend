@@ -262,13 +262,13 @@ endpoint(AI + "/risk-profiles/high_risk/", "member", get=(officer_only(200), Non
 endpoint(AI + "/risk-profiles/{profile}/", "member", get=(member_object(), None))
 endpoint(AI + "/risk-profiles/{profile}/recalculate/", "member",
          get=((405, 405, 405, 403, 405, 401), None), post=(officer_only(200, 404), {}))
-endpoint(AI + "/manual-reviews/", "member", get=(staff(200), None))
-endpoint(AI + "/manual-reviews/{review}/", "member", get=(staff(200, 404), None))
-endpoint(AI + "/manual-reviews/{review}/assign/", "member",
-         get=(staff(405), None),
+endpoint(AI + "/manual-reviews/", "officer", get=(officer_only(200), None))
+endpoint(AI + "/manual-reviews/{review}/", "officer", get=(officer_only(200, 404), None))
+endpoint(AI + "/manual-reviews/{review}/assign/", "officer",
+         get=(officer_only(405), None),
          post=((403, 200, 403, 403, 404, 401), {}))
-endpoint(AI + "/manual-reviews/{review}/resolve/", "member",
-         get=(staff(405), None),
+endpoint(AI + "/manual-reviews/{review}/resolve/", "officer",
+         get=(officer_only(405), None),
          post=((403, 200, 403, 403, 404, 401), {"decision": "approved"}))
 endpoint(AI + "/monitoring/", "admin", get=(admin_only(200), None))
 endpoint(AI + "/emissions-overview/", "member", get=(staff(200), None))
