@@ -60,7 +60,7 @@ class ReportGenerator:
                 date_to=date_to,
             )
             return _sanitize_for_json(data)
-        except Exception as exc:
+        except Exception:
             logger.exception("report.generate_failed | type=%s org=%s", report_type, organization.id)
             raise
 
@@ -71,7 +71,9 @@ class ReportGenerator:
             raise ValueError("vendor is required for vendor_compliance_report")
 
         try:
-            return generate_vendor_compliance_report(vendor, organization)
+            return generate_vendor_compliance_report(
+                vendor, organization, date_from=date_from, date_to=date_to,
+            )
         except Exception:
             logger.exception(
                 "report.vendor_compliance_report_failed | vendor=%s org=%s",

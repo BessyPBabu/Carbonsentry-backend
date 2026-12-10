@@ -1,6 +1,17 @@
+import logging
+
 from django.contrib.auth import authenticate
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
-from rest_framework.exceptions import AuthenticationFailed
+from rest_framework.exceptions import APIException, AuthenticationFailed
+
+from .models import User
+
+
+logger = logging.getLogger("accounts.auth")
+
+
+class OrganizationNotVerified(APIException):
+    status_code = 403
 
 
 class EmailTokenObtainPairSerializer(TokenObtainPairSerializer):
@@ -18,6 +29,29 @@ class EmailTokenObtainPairSerializer(TokenObtainPairSerializer):
         email = attrs.get("email", "").lower().strip()
         password = attrs.get("password")
 
+        # Verify the password before revealing anything about the account.
+        # authenticate() cannot be used first: it also rejects inactive users.
+        candidate = User.objects.select_related("organization").filter(email=email).first()
+        if candidate is None:
+            User().set_password(password)  # same hashing cost as a real account
+            raise AuthenticationFailed("Invalid email or password")
+        if not candidate.check_password(password):
+            raise AuthenticationFailed("Invalid email or password")
+
+        if not candidate.organization.is_verified:
+            logger.warning(
+                "login_blocked.org_not_verified | email=%s org_id=%s",
+                email, candidate.organization_id,
+            )
+            raise OrganizationNotVerified({
+                "error": "Organization not verified",
+                "message": "Please verify your organization email address before logging in.",
+                "email": candidate.organization.primary_email,
+            })
+
+        if not candidate.is_active:
+            raise AuthenticationFailed("This account has been disabled. Contact your administrator.")
+
         user = authenticate(
             request=self.context.get("request"),
             username=email,
@@ -26,9 +60,6 @@ class EmailTokenObtainPairSerializer(TokenObtainPairSerializer):
 
         if not user:
             raise AuthenticationFailed("Invalid email or password")
-
-        if not user.is_active:
-            raise AuthenticationFailed("Account is inactive")
 
         data = super().validate({
             "email": email,

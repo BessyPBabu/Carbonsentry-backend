@@ -23,7 +23,10 @@ if [ "$1" = "web" ]; then
     python manage.py collectstatic --noinput
     exec daphne -b 0.0.0.0 -p 8000 carbonsentry.asgi:application
 elif [ "$1" = "celery" ]; then
+    python -c "from ai_validation.worker_metrics import reset_multiprocess_dir; reset_multiprocess_dir()"
     exec celery -A carbonsentry worker -l info
+elif [ "$1" = "beat" ]; then
+    exec celery -A carbonsentry beat -l info
 else
     exec "$@"
 fi

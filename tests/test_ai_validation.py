@@ -12,6 +12,7 @@ from ai_validation.models import (
     IndustryEmissionThreshold, VendorRiskProfile, ManualReviewQueue,
 )
 from ai_validation.services.validators import DataValidator
+from ai_validation.services.schemas import MetadataOutput
 from ai_validation.services.risk_calculator import RiskCalculator
 from ai_validation.constants import MIN_AUTO_APPROVE_CONFIDENCE
 
@@ -298,12 +299,36 @@ class TestDataValidator:
         assert DataValidator.normalize_unit("metric_tons") == "tonnes"
         assert DataValidator.normalize_unit("tonne") == "tonnes"
 
-    def test_normalize_unit_unknown_defaults_to_tonnes(self):
-        assert DataValidator.normalize_unit("unknown_unit") == "tonnes"
+    def test_normalize_unit_unknown_is_blank(self):
+        assert DataValidator.normalize_unit("unknown_unit") == ""
+        assert DataValidator.normalize_unit("pounds") == ""
 
-    def test_normalize_unit_empty_defaults_to_tonnes(self):
-        assert DataValidator.normalize_unit("") == "tonnes"
-        assert DataValidator.normalize_unit(None) == "tonnes"
+    def test_normalize_unit_empty_is_blank(self):
+        assert DataValidator.normalize_unit("") == ""
+        assert DataValidator.normalize_unit(None) == ""
+
+    @pytest.mark.parametrize("raw", [
+        "t", "ton", "TONS", "tonne", "Tonnes", "tCO2", "tCO₂e", "tCO2-e", "t.CO2e",
+        "metric ton", "Metric Tons", "metric tonnes", "MT", "tonnes CO2e",
+    ])
+    def test_normalize_unit_tonne_variants(self, raw):
+        assert DataValidator.normalize_unit(raw) == "tonnes"
+
+    @pytest.mark.parametrize("raw", [
+        "kg", "KGS", "Kilogram", "kilograms", "kgCO2", "kg CO₂e", "kg.CO2e",
+    ])
+    def test_normalize_unit_kg_variants(self, raw):
+        assert DataValidator.normalize_unit(raw) == "kg"
+
+    def test_schema_unit_matches_validator(self):
+        assert MetadataOutput(co2_unit="Metric Tons").co2_unit == "tonnes"
+        assert MetadataOutput(co2_unit="lbs").co2_unit == ""
+        assert MetadataOutput().co2_unit == ""
+
+    def test_unrecognised_unit_is_logged(self, caplog):
+        with caplog.at_level("WARNING"):
+            DataValidator.normalize_unit("furlongs")
+        assert "furlongs" in caplog.text
 
 
 # ── Constants sanity checks ───────────────────────────────────────────────────
@@ -363,6 +388,31 @@ class TestDocumentValidationViewSet:
     def test_recent_endpoint(self, officer_client, completed_validation):
         res = officer_client.get("/api/ai-validation/validations/recent/")
         assert res.status_code == 200
+
+    def test_viewer_cannot_read_audit_logs(self, viewer_client, completed_validation):
+        AIAuditLog.objects.create(
+            document_validation=completed_validation,
+            validation_step="readability",
+            prompt_sent="secret prompt",
+            raw_response="raw response",
+            success=True,
+        )
+        res = viewer_client.get(validation_logs_url(completed_validation.id))
+        assert res.status_code == 403
+        assert "secret prompt" not in str(res.content)
+
+    def test_admin_can_read_audit_logs(self, admin_client, completed_validation):
+        assert admin_client.get(validation_logs_url(completed_validation.id)).status_code == 200
+
+    def test_audit_logs_of_other_org_are_not_visible(self, admin_client, org_b_validations):
+        other = DocumentValidation.objects.get(document__vendor__organization=org_b_validations, status="processing")
+        assert admin_client.get(validation_logs_url(other.id)).status_code == 404
+
+    def test_viewer_still_reads_validation_statistics(self, viewer_client, completed_validation):
+        assert viewer_client.get("/api/ai-validation/validations/statistics/").status_code == 200
+
+    def test_viewer_still_reads_dashboard_stats(self, viewer_client, risk_profile):
+        assert viewer_client.get("/api/ai-validation/risk-profiles/dashboard_stats/").status_code == 200
 
     def test_audit_logs_endpoint(self, officer_client, completed_validation):
         AIAuditLog.objects.create(
@@ -915,8 +965,7 @@ class TestAIMonitoringView:
         res = admin_client.get(MONITORING_URL)
         assert "metrics" in res.data
 
-    def test_source_is_always_database(self, admin_client, settings):
-        settings.PROMETHEUS_URL = "http://prometheus:9090"
+    def test_source_is_always_database(self, admin_client):
         with patch("requests.get") as mock_get:
             res = admin_client.get(MONITORING_URL)
         assert res.data["source"] == "database"
@@ -1072,6 +1121,7 @@ class TestRiskCalculator:
         assert profile.risk_level in ("low", "medium")
 
     def test_high_emissions_returns_high_risk(self, vendor, threshold, document, completed_validation):
+        Document.objects.filter(pk=document.pk).update(status="valid")
         ExtractedMetadata.objects.create(
             document_validation=completed_validation,
             document=document,
@@ -1083,6 +1133,7 @@ class TestRiskCalculator:
         assert profile.risk_level in ("high", "critical")
 
     def test_critical_emissions_returns_critical_risk(self, vendor, threshold, document, completed_validation):
+        Document.objects.filter(pk=document.pk).update(status="valid")
         ExtractedMetadata.objects.create(
             document_validation=completed_validation,
             document=document,
@@ -1094,6 +1145,7 @@ class TestRiskCalculator:
         assert profile.risk_level == "critical"
 
     def test_kg_unit_converted_to_tonnes(self, vendor, threshold, document, completed_validation):
+        Document.objects.filter(pk=document.pk).update(status="valid")
         ExtractedMetadata.objects.create(
             document_validation=completed_validation,
             document=document,
@@ -1130,6 +1182,7 @@ class TestRiskCalculator:
         assert float(profile.risk_score) >= 15
 
     def test_future_expiry_no_extra_penalty(self, vendor, threshold, document, completed_validation):
+        Document.objects.filter(pk=document.pk).update(status="valid")
         ExtractedMetadata.objects.create(
             document_validation=completed_validation,
             document=document,
@@ -1156,6 +1209,7 @@ class TestRiskCalculator:
         assert VendorRiskProfile.objects.filter(vendor=vendor).exists()
 
     def test_exceeds_threshold_flag_set(self, vendor, threshold, document, completed_validation):
+        Document.objects.filter(pk=document.pk).update(status="valid")
         ExtractedMetadata.objects.create(
             document_validation=completed_validation,
             document=document,
@@ -1299,9 +1353,26 @@ class TestManualReviewQueueViewSet:
         res = officer_client.get(REVIEW_URL, {"priority": "medium"})
         assert res.status_code == 200
 
-    def test_viewer_can_list_reviews(self, viewer_client, review_item):
+    def test_viewer_cannot_list_reviews(self, viewer_client, review_item):
         res = viewer_client.get(REVIEW_URL)
+        assert res.status_code == 403
+
+    def test_viewer_cannot_retrieve_review(self, viewer_client, review_item):
+        assert viewer_client.get(f"{REVIEW_URL}{review_item.id}/").status_code == 403
+
+    def test_admin_and_officer_can_retrieve_review(self, admin_client, officer_client, review_item):
+        assert admin_client.get(f"{REVIEW_URL}{review_item.id}/").status_code == 200
+        assert officer_client.get(f"{REVIEW_URL}{review_item.id}/").status_code == 200
+
+    def test_admin_list_excludes_other_org_reviews(self, admin_client, review_item, org_b_validations):
+        res = admin_client.get(REVIEW_URL)
         assert res.status_code == 200
+        results = res.data.get("results", res.data)
+        assert [str(r["id"]) for r in results] == [str(review_item.id)]
+
+    def test_other_org_review_is_not_retrievable(self, admin_client, org_b_validations):
+        other = ManualReviewQueue.objects.get(reason="B only")
+        assert admin_client.get(f"{REVIEW_URL}{other.id}/").status_code == 404
 
     def test_response_includes_validation_data(self, officer_client, review_item):
         res = officer_client.get(REVIEW_URL)

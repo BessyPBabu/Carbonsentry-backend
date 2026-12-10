@@ -13,6 +13,10 @@ class RegisterRateThrottle(AnonRateThrottle):
     scope = "register"
 
 
+class ResendVerificationRateThrottle(AnonRateThrottle):
+    scope = "resend_verification"
+
+
 class OtpVerifyRateThrottle(AnonRateThrottle):
     scope = "otp_verify"
 

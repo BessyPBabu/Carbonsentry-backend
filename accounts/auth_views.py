@@ -4,17 +4,17 @@ from django.core.mail import send_mail
 from django.contrib.auth.tokens import PasswordResetTokenGenerator
 from django.utils.http import urlsafe_base64_encode
 from django.utils.encoding import force_bytes
-from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
 from rest_framework.views import APIView
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import status
-from rest_framework_simplejwt.views import TokenObtainPairView
+from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 from rest_framework_simplejwt.tokens import RefreshToken
-from rest_framework.exceptions import AuthenticationFailed
-from rest_framework.exceptions import ValidationError as DRFValidationError
+from rest_framework.exceptions import APIException
 
 from .models import User
+from .utils.tokens import blacklist_user_tokens
 from .auth_serializers import EmailTokenObtainPairSerializer
 from .serializers import (
     ForgotPasswordSerializer,
@@ -35,24 +35,12 @@ class LoginView(TokenObtainPairView):
     def post(self, request, *args, **kwargs):
         from audit_logs.services import log_action
 
-        email = request.data.get("email", "").lower().strip()
+        # The serializer rejects bad payloads; this value is only for logging/auditing
+        email = request.data.get("email") if isinstance(request.data, dict) else None
+        email = email.lower().strip() if isinstance(email, str) else ""
 
         try:
             user = User.objects.select_related("organization").filter(email=email).first()
-
-            if user and not user.organization.is_verified:
-                logger.warning(
-                    "login_blocked.org_not_verified | email=%s org_id=%s",
-                    email, user.organization_id,
-                )
-                return Response(
-                    {
-                        "error": "Organization not verified",
-                        "message": "Please verify your organization email address before logging in.",
-                        "email": user.organization.primary_email,
-                    },
-                    status=status.HTTP_403_FORBIDDEN,
-                )
 
             response = super().post(request, *args, **kwargs)
 
@@ -70,7 +58,7 @@ class LoginView(TokenObtainPairView):
 
             return response
 
-        except (AuthenticationFailed, DRFValidationError):
+        except APIException:
             raise
         except Exception as exc:
             logger.exception("login_error | email=%s error=%s", email, str(exc))
@@ -78,6 +66,15 @@ class LoginView(TokenObtainPairView):
                 {"error": "Login failed. Please try again."},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+
+
+class RefreshView(TokenRefreshView):
+    def post(self, request, *args, **kwargs):
+        try:
+            return super().post(request, *args, **kwargs)
+        except User.DoesNotExist:
+            # simplejwt lets this surface as a 500 when the account was deleted
+            raise InvalidToken("User no longer exists")
 
 
 class LogoutView(APIView):
@@ -136,13 +133,13 @@ class ForgotPasswordView(APIView):
             )
 
             logger.info("password_reset_email_sent | email=%s", email)
-            return Response({"message": "Password reset link sent to your email", "email": email})
-
         except User.DoesNotExist:
-            return Response({"message": "If an account exists with this email, you will receive a reset link"})
+            pass
         except Exception as exc:
             logger.exception("password_reset_email_failed | email=%s error=%s", email, str(exc))
-            return Response({"error": "Failed to send reset email."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+        # Same response in every case so accounts cannot be enumerated
+        return Response({"message": "If an account exists with this email, you will receive a reset link"})
 
 
 class ResetPasswordView(APIView):
@@ -169,6 +166,9 @@ class ForceChangePasswordView(APIView):
         serializer.save()
 
         user = request.user
+        # end every other session, then give this one a fresh token pair
+        blacklist_user_tokens(user)
+        refresh = EmailTokenObtainPairSerializer.get_token(user)
         logger.info("password_change_success | user=%s role=%s", user.email, user.role)
 
         redirect_mapping = {
@@ -179,6 +179,8 @@ class ForceChangePasswordView(APIView):
 
         return Response({
             "message": "Password changed successfully",
+            "access":  str(refresh.access_token),
+            "refresh": str(refresh),
             "user": {
                 "email":               user.email,
                 "role":                user.role,

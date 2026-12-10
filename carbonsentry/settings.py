@@ -10,6 +10,8 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.0/ref/settings/
 """
 import os
+
+from celery.schedules import crontab
 import dj_database_url
 import ssl as _ssl
 from pathlib import Path
@@ -73,21 +75,16 @@ MIDDLEWARE = [
 
 ROOT_URLCONF = "carbonsentry.urls"
 
-CORS_ALLOWED_ORIGINS = [
-    "http://localhost:3000",
-    "http://localhost:5173",
-    "https://carbonsentry.bessypbabu.online",
-    "https://www.carbonsentry.bessypbabu.online",
-    "https://carbonsentry.vercel.app",
-    
-        
-]
+def _csv_env(name, default):
+    return [item.strip() for item in os.getenv(name, default).split(",") if item.strip()]
 
-CSRF_TRUSTED_ORIGINS = [
-    "https://www.carbonsentry.bessypbabu.online",
-    "https://carbonsentry.bessypbabu.online",
-    "https://carbonsentry.vercel.app",
-]
+
+CORS_ALLOWED_ORIGINS = _csv_env(
+    "CORS_ALLOWED_ORIGINS",
+    "http://localhost,http://localhost:3000,http://localhost:5173",
+)
+
+CSRF_TRUSTED_ORIGINS = _csv_env("CSRF_TRUSTED_ORIGINS", "http://localhost")
 
 # CORS_ALLOW_ALL_ORIGINS = False
 
@@ -168,6 +165,9 @@ AUTH_PASSWORD_VALIDATORS = [
 ]
 
 
+PASSWORD_RESET_TIMEOUT = 60 * 60 * 24  # 24 hours, as the emails state
+
+
 # Internationalization
 # https://docs.djangoproject.com/en/6.0/topics/i18n/
 
@@ -191,7 +191,7 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
-        'rest_framework_simplejwt.authentication.JWTAuthentication',
+        'accounts.authentication.PasswordChangeEnforcingJWTAuthentication',
     ),
     'DEFAULT_PERMISSION_CLASSES': (
         "accounts.permissions.password_enforcement.EnforcePasswordChange",
@@ -203,6 +203,7 @@ REST_FRAMEWORK = {
         'login': '5/min',
         'password_reset': '5/min',
         'register': '10/hour',
+        'resend_verification': '5/min',
         'otp_verify': '20/min',
         'token_validate': '30/min',
     },
@@ -318,9 +319,19 @@ CELERY_ACCEPT_CONTENT  = ['json']
 CELERY_TASK_SERIALIZER = 'json'
 CELERY_RESULT_SERIALIZER = 'json'
 CELERY_TIMEZONE = 'UTC'
+CELERY_BEAT_SCHEDULE = {
+    'expire-overdue-documents': {
+        'task': 'vendors.tasks.expire_overdue_documents',
+        'schedule': crontab(hour=0, minute=30),
+    },
+    'send-document-expiry-reminders': {
+        'task': 'vendors.tasks.send_document_expiry_reminders',
+        'schedule': crontab(hour=3, minute=30),
+    },
+}
+DOCUMENT_EXPIRY_REMINDER_DAYS = int(os.getenv('DOCUMENT_EXPIRY_REMINDER_DAYS', 30))
 CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
 
 GEMINI_API_KEY =os.getenv('GEMINI_API_KEY')
 
-PROMETHEUS_URL = os.getenv("PROMETHEUS_URL", "http://prometheus:9090")
-GRAFANA_URL = os.getenv("GRAFANA_URL", "https://www.carbonsentry.bessypbabu.online/grafana")
+GRAFANA_URL = os.getenv("GRAFANA_URL", "http://localhost/grafana/")

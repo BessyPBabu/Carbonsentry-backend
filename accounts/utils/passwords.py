@@ -1,5 +1,7 @@
 import secrets
 import string
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
 
 
@@ -36,6 +38,17 @@ def validate_strong_password(password: str) -> None:
         raise serializers.ValidationError(
             "Password must contain at least one special character"
         )
+
+
+def check_password_policy(password, user, field):
+    """Strength rules plus AUTH_PASSWORD_VALIDATORS, reported on ``field``."""
+    try:
+        validate_strong_password(password)
+        validate_password(password, user=user)
+    except serializers.ValidationError as exc:
+        raise serializers.ValidationError({field: exc.detail})
+    except DjangoValidationError as exc:
+        raise serializers.ValidationError({field: exc.messages})
 
 
 def generate_temp_password(length: int = 12) -> str:

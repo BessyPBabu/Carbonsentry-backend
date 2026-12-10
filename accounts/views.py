@@ -1,10 +1,12 @@
 import logging
 from django.conf import settings
+from django.db import transaction
 from django.utils import timezone
 from rest_framework.views import APIView
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import generics, status, filters
+from rest_framework.exceptions import ValidationError
 from .models import User, Organization
 from .serializers import (
     OrganizationRegisterSerializer,
@@ -12,13 +14,17 @@ from .serializers import (
     UserListSerializer,
     AddUserSerializer,
     EditUserSerializer,
+    ResendVerificationSerializer,
 )
 from .permissions import IsAdmin
-from .throttling import RegisterRateThrottle
+from .throttling import RegisterRateThrottle, ResendVerificationRateThrottle
 from .utils.passwords import generate_temp_password
+from .utils.tokens import blacklist_user_tokens
 from .utils.email_verification import (
+    generate_verification_token,
     hash_token,
     is_verification_token_valid,
+    send_organization_verification_email,
     send_password_reset_email,
 )
 
@@ -35,21 +41,63 @@ class OrganizationRegisterView(APIView):
 
         organization = serializer.save()
 
-        logger.info(
-            "org.registered | org_id=%s admin_email=%s",
-            organization.id,
-            organization.primary_email,
-        )
+        if organization.is_existing_account:
+            logger.info("org.register_existing_email | email_sent=%s", organization.email_sent)
+        else:
+            logger.info(
+                "org.registered | org_id=%s admin_email=%s",
+                organization.id,
+                organization.primary_email,
+            )
+
+        if organization.email_sent:
+            message = "Registration successful! Please check your email to verify your account."
+            next_step = "Check your email and click the verification link to complete registration."
+        else:
+            message = "Registration successful, but we could not send the verification email."
+            next_step = "Request a new verification link to complete registration."
 
         return Response(
             {
-                "message": "Registration successful! Please check your email to verify your account.",
+                "message": message,
                 "email": organization.primary_email,
-                "next_step": "Check your email and click the verification link to complete registration.",
+                "next_step": next_step,
+                "email_sent": organization.email_sent,
             },
             status=status.HTTP_201_CREATED,
         )
     
+class ResendVerificationView(APIView):
+    permission_classes = [AllowAny]
+    throttle_classes   = [ResendVerificationRateThrottle]
+
+    def post(self, request):
+        serializer = ResendVerificationSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        admin = User.objects.select_related("organization").filter(
+            email=serializer.validated_data["email"],
+            role=User.Role.ADMIN,
+            organization__is_verified=False,
+        ).first()
+
+        if admin:
+            organization = admin.organization
+            token = generate_verification_token()
+            organization.email_verification_token = hash_token(token)
+            organization.email_verification_sent_at = timezone.now()
+            organization.save(update_fields=["email_verification_token", "email_verification_sent_at"])
+            email_sent = send_organization_verification_email(organization, token)
+            logger.info(
+                "org.verification_resent | org_id=%s email_sent=%s",
+                organization.id, email_sent,
+            )
+
+        return Response({
+            "message": "If an unverified account exists with this email, a new verification link has been sent.",
+        })
+
+
 class VerifyOrganizationEmailView(APIView):
     permission_classes = [AllowAny]
 
@@ -91,7 +139,7 @@ class VerifyOrganizationEmailView(APIView):
                 return Response(
                     {
                         "error": "Verification link expired",
-                        "message": "This verification link has expired. Please contact support."
+                        "message": "This verification link has expired. Please request a new verification link."
                     },
                     status=status.HTTP_400_BAD_REQUEST,
                 )
@@ -193,10 +241,27 @@ class UserListView(generics.ListAPIView):
     filter_backends = [filters.SearchFilter]
     search_fields = ["email", "full_name"]
 
+    ORDERING_FIELDS = ("full_name", "email", "role")
+
     def get_queryset(self):
-        return User.objects.filter(
+        queryset = User.objects.filter(
             organization=self.request.user.organization
         )
+        params = self.request.query_params
+
+        role = params.get("role")
+        if role:
+            queryset = queryset.filter(role=role)
+
+        account_status = params.get("status")
+        if account_status in ("active", "inactive"):
+            queryset = queryset.filter(is_active=account_status == "active")
+
+        ordering = params.get("ordering")
+        if ordering in self.ORDERING_FIELDS:
+            queryset = queryset.order_by(ordering, "id")
+
+        return queryset
 
 
 class AddUserView(generics.CreateAPIView):
@@ -217,6 +282,11 @@ class EditUserView(generics.RetrieveUpdateDestroyAPIView):
             organization=self.request.user.organization
         )
 
+    def perform_destroy(self, instance):
+        if instance.pk == self.request.user.pk:
+            raise ValidationError({"error": "You cannot delete your own account"})
+        instance.delete()
+
 
 class ResetUserPasswordView(APIView):
     permission_classes = [IsAuthenticated, IsAdmin]
@@ -229,12 +299,31 @@ class ResetUserPasswordView(APIView):
             )
 
             temp_password = generate_temp_password()
+
+            # Send before saving: a failed send leaves the old password in place,
+            # without holding a transaction open across SMTP.
+            if not send_password_reset_email(user, temp_password):
+                logger.error("user.password_reset_failed | user_id=%s reason=email_not_sent", user.id)
+                return Response(
+                    {
+                        "error": "The email could not be sent, so the password was not changed. Please try again.",
+                        "email_sent": False,
+                    },
+                    status=status.HTTP_502_BAD_GATEWAY,
+                )
+
+            # Only a pending invitee is activated; otherwise is_active is left alone
+            pending_invitee = not user.has_usable_password()
             user.set_password(temp_password)
             user.must_change_password = True
-            user.is_active = False
-            user.save(update_fields=["password", "must_change_password", "is_active"])
+            update_fields = ["password", "must_change_password", "updated_at"]
+            if pending_invitee:
+                user.is_active = True
+                update_fields.append("is_active")
 
-            send_password_reset_email(user, temp_password)
+            with transaction.atomic():
+                user.save(update_fields=update_fields)
+                blacklist_user_tokens(user)
 
             logger.info(
                 "user.password_reset_by_admin | target=%s by_admin=%s",

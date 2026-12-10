@@ -47,14 +47,32 @@ class Command(BaseCommand):
 
         with transaction.atomic():
             profile = calculator.calculate(vendor)
-            after = (vendor.risk_level, profile.risk_level, profile.risk_score)
+            after = self._values(vendor, profile)
             if dry_run:
                 transaction.set_rollback(True)
 
-        return before != after
+        if before == after:
+            return False
+
+        self.stdout.write(
+            f"vendor={vendor.id} total {self._fmt(before[3])} -> {self._fmt(after[3])} "
+            f"level {self._fmt(before[1])} -> {self._fmt(after[1])} "
+            f"score {self._fmt(before[2])} -> {self._fmt(after[2])} "
+            f"exceeds {self._fmt(before[4])} -> {self._fmt(after[4])}"
+        )
+        return True
 
     def _snapshot(self, vendor):
         profile = VendorRiskProfile.objects.filter(vendor=vendor).first()
         if profile is None:
-            return (vendor.risk_level, None, None)
-        return (vendor.risk_level, profile.risk_level, profile.risk_score)
+            return (vendor.risk_level, None, None, None, None)
+        return self._values(vendor, profile)
+
+    def _values(self, vendor, profile):
+        return (
+            vendor.risk_level, profile.risk_level, profile.risk_score,
+            profile.total_co2_emissions, profile.exceeds_threshold,
+        )
+
+    def _fmt(self, value):
+        return "-" if value is None else str(value)

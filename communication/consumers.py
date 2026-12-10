@@ -159,7 +159,7 @@ class ChatConsumer(AsyncWebsocketConsumer):
 
             access_token = AccessToken(token_string)
             user_id = access_token['user_id']
-            return User.objects.get(id=user_id)
+            return User.objects.get(id=user_id, is_active=True, must_change_password=False)
         except Exception as exc:
             logger.debug("_get_user_from_jwt failed: %s", str(exc))
             return None

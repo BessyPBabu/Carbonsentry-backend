@@ -1,9 +1,12 @@
+import logging
 import secrets
 import hashlib
 from datetime import timedelta
 from django.conf import settings
 from django.core.mail import send_mail
 from django.utils import timezone
+
+logger = logging.getLogger("accounts.email")
 
 
 def generate_verification_token():
@@ -45,8 +48,8 @@ CarbonSentry Team
             fail_silently=False,
         )
         return True
-    except Exception as e:
-        print(f"Failed to send verification email: {e}")
+    except Exception:
+        logger.exception("verification_email_failed")
         return False
 
 
@@ -84,8 +87,8 @@ CarbonSentry Team
             fail_silently=False,
         )
         return True
-    except Exception as e:
-        print(f"Failed to send welcome email: {e}")
+    except Exception:
+        logger.exception("welcome_email_failed")
         return False
 
 
@@ -119,8 +122,40 @@ CarbonSentry Team
             fail_silently=False,
         )
         return True
-    except Exception as e:
-        print(f"Failed to send password reset email: {e}")
+    except Exception:
+        logger.exception("password_reset_email_failed")
+        return False
+
+
+def send_account_exists_email(email):
+    message = f"""
+Hello,
+
+Someone tried to register a new CarbonSentry organization with this email address.
+
+You already have an account. Log in here:
+{settings.FRONTEND_URL}/login
+
+If you have forgotten your password, reset it here:
+{settings.FRONTEND_URL}/forgot-password
+
+If this was not you, you can ignore this email.
+
+Best regards,
+CarbonSentry Team
+    """.strip()
+
+    try:
+        send_mail(
+            subject="CarbonSentry - You already have an account",
+            message=message,
+            from_email=settings.DEFAULT_FROM_EMAIL,
+            recipient_list=[email],
+            fail_silently=False,
+        )
+        return True
+    except Exception:
+        logger.exception("account_exists_email_failed")
         return False
 
 
@@ -131,7 +166,8 @@ def is_verification_token_valid(organization, token, hours=24):
     if organization.email_verification_token != hash_token(token):
         return False
     
-    if organization.created_at < timezone.now() - timedelta(hours=hours):
+    issued_at = organization.email_verification_sent_at or organization.created_at
+    if issued_at < timezone.now() - timedelta(hours=hours):
         return False
     
     return True

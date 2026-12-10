@@ -12,6 +12,7 @@ class Organization(models.Model):
     primary_email = models.EmailField(db_index=True)
     is_verified = models.BooleanField(default=False, db_index=True)
     email_verification_token = models.CharField(max_length=255, null=True, blank=True)
+    email_verification_sent_at = models.DateTimeField(null=True, blank=True)
     email_verified_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
 

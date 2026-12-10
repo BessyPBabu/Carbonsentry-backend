@@ -1,5 +1,6 @@
 # tests/conftest.py
 import pytest
+from unittest.mock import MagicMock, patch
 from django.core import mail
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -141,3 +142,28 @@ def clear_mail():
     mail.outbox = []
     yield
     mail.outbox = []
+
+
+# ── Isolation: nothing in the suite may reach a real LLM or task queue ───────
+
+class _NoNetworkLLM:
+    def with_structured_output(self, schema):
+        return self
+
+    def invoke(self, *args, **kwargs):
+        raise RuntimeError("LLM network access is disabled in tests; mock the client")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_llm(request):
+    if request.node.get_closest_marker("real_llm_builder"):
+        yield
+        return
+    with patch("ai_validation.services.langchain_client._build_llm", return_value=_NoNetworkLLM()):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _validation_tasks_are_not_run_inline():
+    with patch("ai_validation.tasks.validate_document_async.delay", return_value=MagicMock(id="test-task")):
+        yield
