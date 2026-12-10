@@ -244,8 +244,8 @@ for _name in ("industries", "document-types", "industry-documents"):
 endpoint(V + "/documents/", "member", get=(everyone(200), None))
 endpoint(V + "/documents/{document}/", "member", get=(member_object(), None))
 for _kind in ("file", "download"):
-    endpoint(V + "/documents/{document}/" + _kind + "/", "public",
-             get=((200, 200, 200, 403, 404, 403), None))
+    endpoint(V + "/documents/{document}/" + _kind + "/", "member",
+             get=(member_object(), None))
 
 # ai validation
 endpoint(AI + "/validations/", "member", get=(everyone(200), None))
@@ -590,11 +590,11 @@ def test_config_create_requires_platform_staff(world, name, is_staff, expected):
 UPLOAD_URL = V + "/upload/upload-token-a/"
 
 
-def _upload(world, filename):
+def _upload(world, filename, content=b"<script>alert(1)</script>"):
     Document.objects.filter(pk=world.document.pk).update(file="")
     return APIClient().post(UPLOAD_URL, {
         "document_id": str(world.document.id),
-        "file": SimpleUploadedFile(filename, b"<script>alert(1)</script>"),
+        "file": SimpleUploadedFile(filename, content),
     }, format="multipart")
 
 
@@ -621,15 +621,18 @@ def test_public_upload_disallowed_extension_stores_nothing(world, tmp_path, file
 @pytest.mark.django_db
 @pytest.mark.parametrize("ext", ["pdf", "PDF", "jpg", "jpeg", "png", "webp", "tiff", "tif"])
 def test_public_upload_allowed_extension_is_stored(world, ext):
-    response = _upload(world, f"evidence.{ext}")
+    magic = {"pdf": b"%PDF-1.4 ", "jpg": b"\xff\xd8\xff\xe0", "jpeg": b"\xff\xd8\xff\xe0",
+             "png": b"\x89PNG\r\n\x1a\n", "webp": b"RIFF\x00\x00\x00\x00WEBPVP8 ",
+             "tiff": b"II*\x00", "tif": b"II*\x00"}[ext.lower()]
+    response = _upload(world, f"evidence.{ext}", magic + b"0" * 64)
 
     assert response.status_code == 200
     world.document.refresh_from_db()
     assert world.document.status == "uploaded"
 
 
-def _serve(world, tmp_path, kind, name):
-    (tmp_path / name).write_bytes(b"<svg onload=alert(1)>")
+def _serve(world, tmp_path, kind, name, content=b"<svg onload=alert(1)>"):
+    (tmp_path / name).write_bytes(content)
     Document.objects.filter(pk=world.document.pk).update(file=name)
     return _client(world.users["officer"]).get(
         f"{V}/documents/{world.document.id}/{kind}/")
@@ -650,11 +653,12 @@ def test_stored_disallowed_type_is_served_as_octet_stream_attachment(
 @pytest.mark.django_db
 @pytest.mark.parametrize("name, content_type", [
     ("ok.pdf", "application/pdf"), ("ok.png", "image/png"), ("ok.jpg", "image/jpeg")])
-def test_file_view_allowed_type_is_served_inline(world, tmp_path, name, content_type):
-    response = _serve(world, tmp_path, "file", name)
+def test_file_view_allowed_type_is_served_as_attachment(world, tmp_path, name, content_type):
+    magic = {"ok.pdf": b"%PDF-1.4 ", "ok.png": b"\x89PNG\r\n\x1a\n", "ok.jpg": b"\xff\xd8\xff\xe0"}[name]
+    response = _serve(world, tmp_path, "file", name, magic)
 
     assert (response["Content-Type"], response["Content-Disposition"].split(";")[0]) == (
-        content_type, "inline")
+        content_type, "attachment")
 
 
 # ── Vendor chat socket after the token stops being valid ─────────────────────

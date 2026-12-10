@@ -11,6 +11,7 @@ class DocumentListSerializer(serializers.ModelSerializer):
     vendor_id = serializers.UUIDField(source='vendor.id', read_only=True)
     vendor_industry = serializers.CharField(source='vendor.industry.name', read_only=True)
     validation = serializers.SerializerMethodField()
+    file = serializers.SerializerMethodField()
     file_url = serializers.SerializerMethodField()
     download_url = serializers.SerializerMethodField()
 
@@ -24,6 +25,8 @@ class DocumentListSerializer(serializers.ModelSerializer):
             'document_type',
             'document_type_id',
             'file',
+            'file_name',
+            'file_size',
             'file_url',       
             'download_url',
             'status',
@@ -32,6 +35,9 @@ class DocumentListSerializer(serializers.ModelSerializer):
             'upload_attempts',
             'validation'
         ]
+
+    def get_file(self, obj):
+        return None  # media is only reachable through file_url / download_url
 
     def get_validation(self, obj):
         try:
@@ -87,6 +93,7 @@ class DocumentDetailSerializer(serializers.ModelSerializer):
     vendor_industry = serializers.CharField(source='vendor.industry.name', read_only=True)
     vendor_id = serializers.UUIDField(source='vendor.id', read_only=True)
 
+    file = serializers.SerializerMethodField()
     file_url = serializers.SerializerMethodField()
     download_url = serializers.SerializerMethodField()
 
@@ -103,12 +110,17 @@ class DocumentDetailSerializer(serializers.ModelSerializer):
             "document_type_id",
             "status",
             "file",
+            "file_name",
+            "file_size",
             "file_url",      
             "download_url",
             "uploaded_at",
             'upload_attempts',
             "expiry_date",
         ]
+
+    def get_file(self, obj):
+        return None
 
     def get_file_url(self, obj):
         if obj.file:

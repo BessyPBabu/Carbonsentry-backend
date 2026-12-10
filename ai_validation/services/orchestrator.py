@@ -2,6 +2,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout, as_completed
 from decimal import Decimal
 
+from django.db import transaction
 from django.utils import timezone
 
 from .document_preprocessor import DocumentPreprocessor
@@ -11,6 +12,7 @@ from .authenticity_analyzer import AuthenticityAnalyzer
 from .metadata_extractor import MetadataExtractor
 from .risk_calculator import RiskCalculator
 from .units import to_tonnes
+from .run_guard import StaleRun, current_run
 from ..models import DocumentValidation, ManualReviewQueue
 from ..constants import MIN_AUTO_APPROVE_CONFIDENCE
 
@@ -31,11 +33,19 @@ class ValidationOrchestrator:
     def validate_document(self, document, validation) -> DocumentValidation:
         logger.info("orchestrator: start document=%s validation=%s", document.id, validation.id)
 
+        # The file this run is about; set by the task when it took the document
+        if vars(validation).get("run_file_name") is None:
+            validation.run_file_name = (
+                type(document).objects.filter(pk=document.pk)
+                .values_list("file", flat=True).first() or ""
+            )
+
         if validation.status != "processing":
             validation.status = "processing"
             if not validation.started_at:
                 validation.started_at = timezone.now()
-            validation.save(update_fields=["status", "started_at"])
+            with self._guard(validation):
+                validation.save(update_fields=["status", "started_at"])
 
         file_path = document.file.path if document.file else ""
 
@@ -66,11 +76,12 @@ class ValidationOrchestrator:
         validation.readability_score = None
         validation.readability_issues = []
 
-        validation.save(update_fields=[
-            "is_relevant", "detected_document_type", "relevance_confidence",
-            "authenticity_score", "authenticity_indicators", "authenticity_red_flags",
-            "readability_passed", "readability_score", "readability_issues",
-        ])
+        with self._guard(validation):
+            validation.save(update_fields=[
+                "is_relevant", "detected_document_type", "relevance_confidence",
+                "authenticity_score", "authenticity_indicators", "authenticity_red_flags",
+                "readability_passed", "readability_score", "readability_issues",
+            ])
 
         # Early exit: clearly irrelevant — skip extraction to save time and API cost
         if not validation.is_relevant and (rel_result.get("confidence") or 0) >= 70:
@@ -81,8 +92,9 @@ class ValidationOrchestrator:
             validation.overall_confidence = Decimal("20.0")
             validation.requires_manual_review = True
             validation.flagged_reason = "Document is not a carbon compliance document"
-            validation.save(update_fields=["overall_confidence", "requires_manual_review", "flagged_reason"])
-            self._queue(validation, "high", "Not a compliance document")
+            with self._guard(validation):
+                validation.save(update_fields=["overall_confidence", "requires_manual_review", "flagged_reason"])
+                self._queue(validation, "high", "Not a compliance document")
             return self._complete(validation, document, metadata=None)
 
         # ── Extraction ───────────────────────────────────────────────────────
@@ -98,10 +110,11 @@ class ValidationOrchestrator:
         should_flag, flag_reason = self._flag_decision(validation, metadata)
         validation.requires_manual_review = should_flag
         validation.flagged_reason = flag_reason if should_flag else ""
-        validation.save(update_fields=["overall_confidence", "requires_manual_review", "flagged_reason"])
+        with self._guard(validation):
+            validation.save(update_fields=["overall_confidence", "requires_manual_review", "flagged_reason"])
 
-        if should_flag:
-            self._queue(validation, self._priority(validation), flag_reason)
+            if should_flag:
+                self._queue(validation, self._priority(validation), flag_reason)
 
         return self._complete(validation, document, metadata)
 
@@ -232,12 +245,19 @@ class ValidationOrchestrator:
             return "medium"
         return "low"
 
+    def _guard(self, validation):
+        return current_run(validation.document_id, validation.run_file_name)
+
     def _queue(self, validation, priority: str, reason: str):
         try:
-            ManualReviewQueue.objects.get_or_create(
-                document_validation=validation,
-                defaults={"priority": priority, "reason": reason[:255]},
-            )
+            # A resolved review belongs to an earlier run and must not suppress a new one
+            if not ManualReviewQueue.objects.filter(
+                document_validation=validation, status__in=("pending", "in_progress"),
+            ).exists():
+                with transaction.atomic():
+                    ManualReviewQueue.objects.create(
+                        document_validation=validation, priority=priority, reason=reason[:255],
+                    )
         except Exception as exc:
             logger.error(
                 "orchestrator: review queue insert failed validation=%s — %s",
@@ -247,8 +267,11 @@ class ValidationOrchestrator:
 
     def _step(self, validation, step: str):
         try:
-            validation.current_step = step
-            validation.save(update_fields=["current_step"])
+            with self._guard(validation):
+                validation.current_step = step
+                validation.save(update_fields=["current_step"])
+        except StaleRun:
+            raise
         except Exception as exc:
             logger.warning("orchestrator: step save failed step=%s — %s", step, exc)
 
@@ -257,21 +280,26 @@ class ValidationOrchestrator:
         elapsed = self._elapsed(validation.started_at, completed_at)
 
         try:
-            validation.status = "completed"
-            validation.current_step = "completed"
-            validation.completed_at = completed_at
-            validation.total_processing_time_seconds = elapsed
-            validation.save(update_fields=[
-                "status", "current_step", "completed_at", "total_processing_time_seconds"
-            ])
+            with self._guard(validation):
+                validation.status = "completed"
+                validation.current_step = "completed"
+                validation.completed_at = completed_at
+                validation.total_processing_time_seconds = elapsed
+                validation.save(update_fields=[
+                    "status", "current_step", "completed_at", "total_processing_time_seconds"
+                ])
 
-            document.status = "flagged" if validation.requires_manual_review else "valid"
+                document.status = "flagged" if validation.requires_manual_review else "valid"
+                changed = ["status"]
 
-            if metadata and metadata.expiry_date:
-                document.expiry_date = metadata.expiry_date
+                if metadata and metadata.expiry_date:
+                    document.expiry_date = metadata.expiry_date
+                    changed.append("expiry_date")
 
-            document.save()
+                document.save(update_fields=changed)
 
+        except StaleRun:
+            raise
         except Exception as exc:
             logger.error("orchestrator: complete save failed document=%s — %s", document.id, exc)
 
@@ -297,24 +325,25 @@ class ValidationOrchestrator:
         )
         completed_at = timezone.now()
         try:
-            validation.status = "failed"
-            validation.current_step = step
-            validation.error_message = str(error or "")[:1000]
-            validation.completed_at = completed_at
-            validation.requires_manual_review = True
-            validation.flagged_reason = f"failed_at:{step}"
-            validation.total_processing_time_seconds = self._elapsed(
-                validation.started_at, completed_at
-            )
-            validation.save()
+            with self._guard(validation):
+                validation.status = "failed"
+                validation.current_step = step
+                validation.error_message = str(error or "")[:1000]
+                validation.completed_at = completed_at
+                validation.requires_manual_review = True
+                validation.flagged_reason = f"failed_at:{step}"
+                validation.total_processing_time_seconds = self._elapsed(
+                    validation.started_at, completed_at
+                )
+                validation.save()
 
-            self._queue(validation, "high", f"Validation failed at {step}")
+                self._queue(validation, "high", f"Validation failed at {step}")
 
-            try:
-                validation.document.status = "invalid"
-                validation.document.save(update_fields=["status"])
-            except Exception as exc:
-                logger.error("orchestrator: document status update failed — %s", exc)
+                try:
+                    validation.document.status = "invalid"
+                    validation.document.save(update_fields=["status"])
+                except Exception as exc:
+                    logger.error("orchestrator: document status update failed — %s", exc)
 
             try:
                 self.risk.calculate(validation.document.vendor)
@@ -324,6 +353,8 @@ class ValidationOrchestrator:
                     validation.id, exc,
                 )
 
+        except StaleRun:
+            raise
         except Exception as exc:
             logger.error(
                 "orchestrator: fail save itself failed validation=%s — %s", validation.id, exc

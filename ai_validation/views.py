@@ -1,6 +1,7 @@
 import logging
 
 from django.conf import settings
+from django.db import transaction
 from django.db.models import Avg, F, Q
 from django.http import Http404
 from django.utils import timezone
@@ -22,6 +23,24 @@ from .serializers import (
 from .tasks import validate_document_async
 
 logger = logging.getLogger(__name__)
+
+
+def _lock_open_review(review):
+    """Re-read the review under lock; None once it is resolved or superseded."""
+    from vendors.models import Document
+
+    # Document first, the same order the upload and the validation worker use
+    Document.objects.select_for_update().filter(
+        pk=review.document_validation.document_id
+    ).first()
+    locked = ManualReviewQueue.objects.select_for_update().get(pk=review.pk)
+    return None if locked.status == "resolved" else locked
+
+
+def _already_resolved():
+    return Response(
+        {"error": "This review has already been resolved"}, status=status.HTTP_409_CONFLICT,
+    )
 
 
 class DocumentValidationViewSet(viewsets.ReadOnlyModelViewSet):
@@ -276,9 +295,13 @@ class ManualReviewQueueViewSet(viewsets.ReadOnlyModelViewSet):
     def assign(self, request, pk=None):
         try:
             review = self.get_object()
-            review.assigned_to = request.user
-            review.status = "in_progress"
-            review.save(update_fields=["assigned_to", "status"])
+            with transaction.atomic():
+                review = _lock_open_review(review)
+                if review is None:
+                    return _already_resolved()
+                review.assigned_to = request.user
+                review.status = "in_progress"
+                review.save(update_fields=["assigned_to", "status"])
             return Response(self.get_serializer(review).data)
         except Http404:
             raise
@@ -302,19 +325,23 @@ class ManualReviewQueueViewSet(viewsets.ReadOnlyModelViewSet):
 
         try:
             review = self.get_object()
-            review.resolution_decision = decision
-            review.reviewer_notes = notes
-            review.status = "resolved"
-            review.assigned_to = request.user
-            review.resolved_at = timezone.now()
-            review.save()
+            with transaction.atomic():
+                review = _lock_open_review(review)
+                if review is None:
+                    return _already_resolved()
+                review.resolution_decision = decision
+                review.reviewer_notes = notes
+                review.status = "resolved"
+                review.assigned_to = request.user
+                review.resolved_at = timezone.now()
+                review.save()
 
-            doc = review.document_validation.document
-            if decision == "approved":
-                doc.status = "valid"
-            elif decision == "rejected":
-                doc.status = "invalid"
-            doc.save(update_fields=["status"])
+                doc = review.document_validation.document
+                if decision == "approved":
+                    doc.status = "valid"
+                elif decision == "rejected":
+                    doc.status = "invalid"
+                doc.save(update_fields=["status"])
 
             try:
                 from ai_validation.services.risk_calculator import RiskCalculator

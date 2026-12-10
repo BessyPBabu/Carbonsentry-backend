@@ -1,6 +1,7 @@
 import base64
 import io
 import logging
+from contextlib import nullcontext
 from datetime import date, datetime
 from decimal import Decimal
 
@@ -10,6 +11,7 @@ from .langchain_client import LangChainClient, CALL_TIMEOUT_EXTRACTION
 from .prompt_registry import EXTRACTION_PROMPT
 from .document_cache import get_cached, set_cached
 from .validators import DataValidator
+from .run_guard import current_run
 from ..models import AIAuditLog, ExtractedMetadata
 from .schemas import MetadataOutput
 
@@ -26,6 +28,13 @@ def _json_safe(obj):
     if isinstance(obj, date):
         return obj.isoformat()
     return obj
+
+
+def _write_guard(validation):
+    file_name = vars(validation).get("run_file_name")
+    if file_name is None:
+        return nullcontext()
+    return current_run(validation.document_id, file_name)
 
 
 class MetadataExtractor:
@@ -144,44 +153,46 @@ class MetadataExtractor:
         return cleaned
 
     def _save(self, validation, data: dict, raw: dict) -> ExtractedMetadata | None:
-        try:
-            metadata, _ = ExtractedMetadata.objects.update_or_create(
-                document_validation=validation,
-                defaults={
-                    "document": validation.document,
-                    "co2_value": data.get("co2_value"),
-                    "co2_unit": data.get("co2_unit", ""),
-                    "co2_extraction_confidence": data.get("co2_confidence"),
-                    "issue_date": data.get("issue_date"),
-                    "issue_date_confidence": data.get("issue_date_confidence"),
-                    "expiry_date": data.get("expiry_date"),
-                    "expiry_date_confidence": data.get("expiry_date_confidence"),
-                    "issuing_authority": data.get("issuing_authority", ""),
-                    "issuing_authority_confidence": data.get("issuing_authority_confidence"),
-                    "certificate_number": data.get("certificate_number", ""),
-                    "verification_standard": data.get("verification_standard", ""),
-                    "raw_extracted_data": raw,
-                },
-            )
-            return metadata
-        except Exception as exc:
-            logger.error(
-                "metadata_extractor: db save failed validation=%s — %s", validation.id, exc
-            )
-            return None
+        with _write_guard(validation):
+            try:
+                metadata, _ = ExtractedMetadata.objects.update_or_create(
+                    document_validation=validation,
+                    defaults={
+                        "document": validation.document,
+                        "co2_value": data.get("co2_value"),
+                        "co2_unit": data.get("co2_unit", ""),
+                        "co2_extraction_confidence": data.get("co2_confidence"),
+                        "issue_date": data.get("issue_date"),
+                        "issue_date_confidence": data.get("issue_date_confidence"),
+                        "expiry_date": data.get("expiry_date"),
+                        "expiry_date_confidence": data.get("expiry_date_confidence"),
+                        "issuing_authority": data.get("issuing_authority", ""),
+                        "issuing_authority_confidence": data.get("issuing_authority_confidence"),
+                        "certificate_number": data.get("certificate_number", ""),
+                        "verification_standard": data.get("verification_standard", ""),
+                        "raw_extracted_data": raw,
+                    },
+                )
+                return metadata
+            except Exception as exc:
+                logger.error(
+                    "metadata_extractor: db save failed validation=%s — %s", validation.id, exc
+                )
+                return None
 
     def _empty(self, validation, raw: dict) -> ExtractedMetadata | None:
-        try:
-            metadata, _ = ExtractedMetadata.objects.get_or_create(
-                document_validation=validation,
-                defaults={"document": validation.document, "raw_extracted_data": _json_safe(raw)},
-            )
-            return metadata
-        except Exception as exc:
-            logger.error(
-                "metadata_extractor: empty save failed validation=%s — %s", validation.id, exc
-            )
-            return None
+        with _write_guard(validation):
+            try:
+                metadata, _ = ExtractedMetadata.objects.get_or_create(
+                    document_validation=validation,
+                    defaults={"document": validation.document, "raw_extracted_data": _json_safe(raw)},
+                )
+                return metadata
+            except Exception as exc:
+                logger.error(
+                    "metadata_extractor: empty save failed validation=%s — %s", validation.id, exc
+                )
+                return None
 
     def _log(self, validation, ok: bool, output, err: str | None):
         try:

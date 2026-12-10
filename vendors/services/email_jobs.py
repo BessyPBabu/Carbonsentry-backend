@@ -36,7 +36,7 @@ def new_state(job_id, total):
     }
 
 
-def queue_vendor_emails(organization, vendor_ids, actor=None):
+def queue_vendor_emails(organization, vendor_ids, actor=None, document_ids=None):
     from vendors.services.email_tasks import send_bulk_vendor_emails_task
 
     job_id = str(uuid.uuid4())
@@ -51,6 +51,7 @@ def queue_vendor_emails(organization, vendor_ids, actor=None):
             "vendor_ids": [str(v) for v in vendor_ids],
             "job_id": job_id,
             "actor_id": str(actor.id) if actor else None,
+            "document_ids": [str(d) for d in document_ids] if document_ids else None,
         })
     except Exception as exc:
         logger.exception("email_jobs: could not queue org=%s", organization.id)

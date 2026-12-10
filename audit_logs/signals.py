@@ -54,7 +54,8 @@ def _safe_connect():
 
         @receiver(post_save, sender=Document, weak=False)
         def on_document_save(sender, instance, created, **kwargs):
-            if not created:
+            # A row created without a file is a placeholder, not an upload
+            if not created or not instance.file:
                 return
             try:
                 log_action(

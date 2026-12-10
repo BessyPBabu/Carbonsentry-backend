@@ -1,9 +1,8 @@
 import logging
 import uuid
 
-from django.conf import settings
 from django.core.paginator import Paginator, EmptyPage
-from django.db.models import Q
+from django.db.models import Count, Q
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -16,8 +15,7 @@ from vendors.serializers.document_serializers import (
     DocumentDetailSerializer,
     DocumentListSerializer,
 )
-from vendors.services.email_service import EmailService
-from vendors.services.upload_token_services import UploadTokenService
+from vendors.services.email_jobs import EmailQueueError, get_job, queue_vendor_emails
 
 logger = logging.getLogger("vendors.document_views")
 
@@ -63,11 +61,15 @@ class DocumentListView(APIView):
             if not 1 <= page_size <= 200:
                 errors['page_size'] = ['Must be a whole number from 1 to 200']
 
+            try:
+                page_number = int(request.query_params.get('page', 1))
+            except (ValueError, TypeError):
+                page_number = 0
+            if page_number < 1:
+                errors['page'] = ['Must be a whole number of 1 or more']
+
             if errors:
                 return Response(errors, status=status.HTTP_400_BAD_REQUEST)
-
-            if status_filter:
-                documents = documents.filter(status=status_filter)
 
             if vendor_filter:
                 documents = documents.filter(vendor_id=vendor_filter)
@@ -79,12 +81,15 @@ class DocumentListView(APIView):
                     Q(document_type__name__icontains=search)
                 )
 
-            documents = documents.order_by('-uploaded_at', '-id')
+            status_counts = {key: 0 for key, _ in Document.STATUS_CHOICES}
+            status_counts.update(
+                documents.values_list('status').annotate(total=Count('id')).order_by()
+            )
 
-            try:
-                page_number = max(1, int(request.query_params.get('page', 1)))
-            except (ValueError, TypeError):
-                page_number = 1
+            if status_filter:
+                documents = documents.filter(status=status_filter)
+
+            documents = documents.order_by('-uploaded_at', '-id')
 
             paginator = Paginator(documents, page_size)
             try:
@@ -103,6 +108,7 @@ class DocumentListView(APIView):
                 'current_page': page_obj.number,
                 'page_size':    page_size,
                 'results':      serializer.data,
+                'status_counts': status_counts,
             })
 
         except Exception:
@@ -150,9 +156,8 @@ class DocumentResendLinkView(APIView):
     POST /api/vendors/documents/<uuid>/resend-link/
 
     Allowed statuses: pending, invalid, expired
-      - pending  → link never used or expired; vendor needs a fresh link
-      - invalid  → AI rejected; reset to pending so vendor can reupload
-      - expired  → cert expired; reset to pending so vendor can reupload
+    The email is queued like a campaign and names only this document. The
+    document keeps its status and file until the vendor uploads a replacement.
 
     Frontend must show the resend button for all three statuses.
     """
@@ -187,52 +192,24 @@ class DocumentResendLinkView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        vendor           = doc.vendor
-        previous_status  = doc.status
+        vendor = doc.vendor
+        organization = request.user.organization
 
-        # ── Reset invalid/expired docs back to pending ────────────────────
-        # pending docs: keep as-is, just regenerate the token
-        if doc.status in ('invalid', 'expired'):
-            doc.status = 'pending'
-            doc.file   = None
-            doc.save(update_fields=['status', 'file'])
-            logger.info(
-                "DocumentResendLinkView: reset doc=%s from %s → pending",
-                doc.id, previous_status,
-            )
-
-        # ── Generate fresh 72-hr upload token ────────────────────────────
-        token       = UploadTokenService.generate_for_vendor(vendor)
-        upload_link = f"{settings.FRONTEND_URL}/upload/{token}"
-
-        # ── Send email ────────────────────────────────────────────────────
         try:
-            EmailService.send(
-                subject="CarbonSentry — New Document Upload Link",
-                body=(
-                    f"Dear {vendor.name} Team,\n\n"
-                    f"A new secure upload link has been generated for your compliance document submission.\n\n"
-                    f"Document: {doc.document_type.name}\n"
-                    f"Upload Link: {upload_link}\n\n"
-                    f"This link is valid for 72 hours.\n\n"
-                    f"For support: compliance@carbonsentry.com\n\n"
-                    f"Best regards,\nCarbonSentry Compliance Team"
-                ),
-                recipient=vendor.contact_email,
+            job_id = queue_vendor_emails(
+                organization, [vendor.id], actor=request.user, document_ids=[doc.id],
             )
-            email_sent = True
-        except Exception as exc:
-            logger.error(
-                "DocumentResendLinkView: email failed vendor=%s — %s", vendor.id, exc
-            )
-            email_sent = False
+        except EmailQueueError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
-        # ── Audit log — uses the correct action key ───────────────────────
+        job = get_job(organization.id, job_id) or {}
+        email_sent = job.get('sent', 0) > 0 if job.get('status') == 'completed' else None
+
         log_action(
             action='document_reupload_requested',
             entity_type='Document',
             entity_id=str(doc.id),
-            organization=request.user.organization,
+            organization=organization,
             actor=request.user,
             request=request,
             details={
@@ -240,19 +217,21 @@ class DocumentResendLinkView(APIView):
                 'vendor_id':       str(vendor.id),
                 'vendor_name':     vendor.name,
                 'sent_to':         vendor.contact_email,
-                'previous_status': previous_status,
+                'previous_status': doc.status,
                 'email_sent':      email_sent,
+                'job_id':          job_id,
             },
         )
 
         logger.info(
-            "DocumentResendLinkView: ok doc=%s vendor=%s previous=%s email=%s",
-            doc.id, vendor.id, previous_status, email_sent,
+            "DocumentResendLinkView: queued doc=%s vendor=%s job=%s", doc.id, vendor.id, job_id,
         )
 
         return Response({
-            'message':     f'Upload link sent to {vendor.contact_email}',
+            'message':     f'Upload link queued for {vendor.contact_email}',
             'vendor_id':   str(vendor.id),
             'document_id': str(doc.id),
+            'job_id':      job_id,
+            'status':      'queued',
             'email_sent':  email_sent,
         })

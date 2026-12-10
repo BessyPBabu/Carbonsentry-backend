@@ -1,8 +1,11 @@
 import io
 import logging
 import math
-import mimetypes
 import os
+
+from django.conf import settings
+
+from vendors.services.file_types import sniff_mime
 
 logger = logging.getLogger(__name__)
 
@@ -15,7 +18,6 @@ ALLOWED_MIMES = {
     "image/tiff",
 }
 MIN_SIZE_BYTES = 1_024       # 1 KB — blank files rejected
-MAX_SIZE_BYTES = 20_971_520  # 20 MB
 
 
 def _file_entropy(file_path: str) -> float:
@@ -53,7 +55,7 @@ def run(file_path: str) -> tuple[bool, str]:
         logger.info("input_gate: rejected %s — too small (%d bytes)", file_path, size)
         return False, "file_too_small"
 
-    if size > MAX_SIZE_BYTES:
+    if size > settings.MAX_DOCUMENT_UPLOAD_MB * 1024 * 1024:
         logger.info("input_gate: rejected %s — too large (%d bytes)", file_path, size)
         return False, "file_too_large"
 
@@ -62,14 +64,12 @@ def run(file_path: str) -> tuple[bool, str]:
         logger.info("input_gate: rejected %s — extension '%s' not allowed", file_path, ext)
         return False, f"unsupported_extension:{ext}"
 
-    # MIME sniff from file header (first 512 bytes)
+    # MIME sniff from the file's magic bytes
     try:
-        import magic  # python-magic
-        detected_mime = magic.from_file(file_path, mime=True)
-    except Exception:
-        # python-magic not available — fall back to mimetypes
-        detected_mime, _ = mimetypes.guess_type(file_path)
-        detected_mime = detected_mime or "application/octet-stream"
+        with open(file_path, "rb") as f:
+            detected_mime = sniff_mime(f) or "application/octet-stream"
+    except OSError:
+        return False, "file_not_found"
 
     if detected_mime not in ALLOWED_MIMES:
         logger.info(

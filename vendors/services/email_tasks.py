@@ -41,6 +41,7 @@ def send_bulk_vendor_emails_task(self, campaign_data: dict):
     org_id    = campaign_data['organization_id']
     vendor_ids = campaign_data['vendor_ids']
     job_id = campaign_data.get('job_id')
+    document_ids = campaign_data.get('document_ids')
     state = new_state(job_id, len(vendor_ids))
 
     def record(outcome=None):
@@ -99,6 +100,8 @@ def send_bulk_vendor_emails_task(self, campaign_data: dict):
 
             for vendor in vendor_list:
                 pending_docs = Document.objects.filter(vendor=vendor, status__in=('pending', 'invalid', 'expired'))
+                if document_ids:
+                    pending_docs = pending_docs.filter(id__in=document_ids)
 
                 if not pending_docs.exists():
                     logger.info("send_bulk_vendor_emails_task: skipping vendor=%s no pending docs", vendor.id)
