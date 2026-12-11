@@ -245,18 +245,19 @@ class TestVendorMessagesView:
         assert "count" in res.data
         assert "results" in res.data
 
-    def test_messages_ordered_oldest_first(self, officer_client, vendor):
+    def test_messages_ordered_newest_first(self, officer_client, vendor):
         msg1 = Message.objects.create(
             vendor=vendor, sender_type="vendor", content="First"
         )
         msg2 = Message.objects.create(
             vendor=vendor, sender_type="vendor", content="Second"
         )
+        Message.objects.filter(pk=msg1.pk).update(created_at=msg2.created_at - timedelta(seconds=1))
         res = officer_client.get(messages_url(vendor.id))
         contents = [m["content"] for m in res.data["results"]]
         first_idx  = contents.index("First")
         second_idx = contents.index("Second")
-        assert first_idx < second_idx
+        assert second_idx < first_idx
 
     def test_vendor_messages_marked_read_on_fetch(self, officer_client, vendor, message_from_vendor):
         officer_client.get(messages_url(vendor.id))
@@ -352,9 +353,9 @@ class TestVendorChatTokenValidateView:
         res = anon_client.get(validate_url(chat_token.token))
         assert res.data["otp_required"] is True
 
-    def test_valid_token_otp_not_required_when_verified(self, anon_client, verified_chat_token):
+    def test_valid_token_otp_still_required_when_verified(self, anon_client, verified_chat_token):
         res = anon_client.get(validate_url(verified_chat_token.token))
-        assert res.data["otp_required"] is False
+        assert res.data["otp_required"] is True
 
     def test_expired_token_returns_valid_false(self, anon_client, expired_token):
         res = anon_client.get(validate_url(expired_token.token))
@@ -417,13 +418,13 @@ class TestVerifyOtpView:
         assert res.status_code == 400
         assert res.data["success"] is False
 
-    def test_already_verified_returns_success_without_recheck(self, anon_client, verified_chat_token):
+    def test_already_verified_wrong_code_returns_failure(self, anon_client, verified_chat_token):
         res = anon_client.post(VERIFY_OTP_URL, {
             "token":    str(verified_chat_token.token),
-            "otp_code": "000000",  
+            "otp_code": "000000" if verified_chat_token.otp_code != "000000" else "111111",
         }, format="json")
-        assert res.status_code == 200
-        assert res.data["success"] is True
+        assert res.status_code == 400
+        assert res.data["success"] is False
 
     def test_missing_fields_returns_400(self, anon_client):
         assert anon_client.post(VERIFY_OTP_URL, {}, format="json").status_code == 400

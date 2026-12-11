@@ -25,13 +25,6 @@ class EmailService:
             )
             return True
         except Exception as e:
-            logger.error(
-                "Email send failed",
-                extra={
-                    "recipient": recipient,
-                    "subject": subject[:50],
-                    "error": str(e)
-                },
-                exc_info=True
-            )
+            # SMTP error text and tracebacks can carry the recipient address
+            logger.error("Email send failed: %s", type(e).__name__)
             raise

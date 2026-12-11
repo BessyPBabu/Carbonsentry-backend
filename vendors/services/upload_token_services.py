@@ -12,6 +12,22 @@ class UploadTokenService:
 
     @classmethod
     @transaction.atomic
+    def reuse_or_generate(cls, vendor):
+        """Extend the vendor's unexpired token; generate one only if there is none."""
+        current = type(vendor).objects.select_for_update().get(pk=vendor.pk)
+        now = timezone.now()
+        if not (current.upload_token and current.upload_token_expires_at
+                and current.upload_token_expires_at > now):
+            return cls.generate_for_vendor(vendor)
+
+        # update(): only the expiry changes, the token the vendor holds stays
+        type(vendor).objects.filter(pk=vendor.pk).update(
+            upload_token_expires_at=now + timedelta(hours=cls.EXPIRY_HOURS),
+        )
+        return current.upload_token
+
+    @classmethod
+    @transaction.atomic
     def generate_for_vendor(cls, vendor):
         """Generate a single upload token for all vendor documents"""
         try:

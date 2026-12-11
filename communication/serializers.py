@@ -25,6 +25,23 @@ class MessageSerializer(serializers.ModelSerializer):
         return obj.vendor_sender_name or obj.vendor.name
 
 
+class VendorHistoryMessageSerializer(serializers.ModelSerializer):
+    """What a vendor may see: no officer name, email or ids."""
+    sender_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Message
+        fields = [
+            'id', 'content', 'message_type', 'sender_type',
+            'sender_name', 'created_at',
+        ]
+
+    def get_sender_name(self, obj):
+        if obj.sender_type == 'officer':
+            return "Compliance Officer"
+        return obj.vendor_sender_name or obj.vendor.name
+
+
 class ChatTokenSerializer(serializers.ModelSerializer):
     vendor_name = serializers.CharField(source='vendor.name', read_only=True)
     created_by_name = serializers.SerializerMethodField()
@@ -57,6 +74,10 @@ class ChatTokenSerializer(serializers.ModelSerializer):
 class SendChatInviteSerializer(serializers.Serializer):
     vendor_id = serializers.UUIDField()
     email = serializers.EmailField(required=False, allow_blank=True)
+
+
+class WsTicketSerializer(serializers.Serializer):
+    vendor_id = serializers.UUIDField()
 
 
 class ChatVendorListSerializer(serializers.Serializer):

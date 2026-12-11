@@ -7,6 +7,8 @@ from django.db import transaction
 from django.utils import timezone
 
 from audit_logs.services import log_action
+# Celery only autodiscovers <app>.tasks; this registers the email tasks on workers
+from vendors.services import email_tasks  # noqa: F401
 
 logger = logging.getLogger(__name__)
 

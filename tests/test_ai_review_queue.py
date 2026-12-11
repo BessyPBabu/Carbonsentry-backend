@@ -1,4 +1,5 @@
 """Regression tests for the AI review queue fixes."""
+import logging
 from datetime import timedelta
 
 from unittest.mock import patch
@@ -837,3 +838,147 @@ def test_compliance_pdf_does_not_list_reviewer_prefix_inside_ai_reasons(
     texts = _pdf_texts(_report_data(review, verified_org), verified_org, officer_user, vendor)
 
     assert not any("Reviewer reason" in t for t in texts)
+
+
+# ── needs_changes emails the vendor the reason ───────────────────────────────
+
+SEND = "vendors.services.email_service.send_mail"
+DELAY_CHANGES = "vendors.services.email_tasks.send_changes_requested_email_task.delay"
+
+
+def _request_changes(client, review, capture, **body):
+    body.setdefault("decision", "needs_changes")
+    body.setdefault("notes", NOTE)
+    body.setdefault("vendor_reason", "Please upload a signed copy")
+    with capture(execute=True):
+        return _resolve(client, review, **body)
+
+
+@pytest.mark.django_db
+def test_needs_changes_emails_vendor_reason_and_link_without_internal_note(
+    officer_client, review, mailoutbox, django_capture_on_commit_callbacks,
+):
+    response = _request_changes(officer_client, review, django_capture_on_commit_callbacks)
+
+    [mail] = mailoutbox
+    vendor = Vendor.objects.get(pk=review.document_validation.document.vendor_id)
+    assert response.status_code == 200
+    assert mail.to == [vendor.contact_email]
+    assert "Certificate" in mail.body and "Please upload a signed copy" in mail.body
+    assert f"/upload/{vendor.upload_token}" in mail.body
+    assert NOTE not in mail.body + mail.subject
+    assert AuditLog.objects.filter(action="email_sent", entity_id=str(vendor.id)).count() == 1
+
+
+@pytest.mark.django_db
+def test_needs_changes_queues_ids_only(
+    officer_client, officer_user, review, django_capture_on_commit_callbacks,
+):
+    with patch(DELAY_CHANGES) as delay:
+        _request_changes(officer_client, review, django_capture_on_commit_callbacks)
+
+    delay.assert_called_once_with(
+        str(review.document_validation.document_id), str(officer_user.id),
+    )
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("body", [
+    {"decision": "approved"}, {"decision": "rejected"},
+    {"vendor_reason": ""}, {"vendor_reason": "   "},
+], ids=["approved", "rejected", "no-reason", "blank-reason"])
+def test_resolve_other_outcomes_send_no_email(
+    officer_client, review, mailoutbox, django_capture_on_commit_callbacks, body,
+):
+    response = _request_changes(
+        officer_client, review, django_capture_on_commit_callbacks, **body,
+    )
+
+    assert response.status_code == 200
+    assert mailoutbox == []
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("client_name", ["admin_client", "viewer_client"])
+def test_resolve_by_non_officer_sends_no_email(
+    request, client_name, review, mailoutbox, django_capture_on_commit_callbacks,
+):
+    response = _request_changes(
+        request.getfixturevalue(client_name), review, django_capture_on_commit_callbacks,
+    )
+
+    assert response.status_code == 403
+    assert mailoutbox == []
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("target", [SEND, DELAY_CHANGES], ids=["smtp", "broker"])
+def test_needs_changes_email_failure_does_not_fail_resolve(
+    officer_client, review, django_capture_on_commit_callbacks, target,
+):
+    with patch(target, side_effect=Exception("down")):
+        response = _request_changes(officer_client, review, django_capture_on_commit_callbacks)
+
+    review.refresh_from_db()
+    assert (response.status_code, review.status) == (200, "in_progress")
+    assert not AuditLog.objects.filter(action="email_sent").exists()
+
+
+@pytest.mark.django_db
+def test_changes_requested_email_skipped_once_reuploaded(
+    officer_client, officer_user, review, mailoutbox, django_capture_on_commit_callbacks,
+):
+    from vendors.services.email_tasks import send_changes_requested_email_task
+
+    with patch(DELAY_CHANGES):
+        _request_changes(officer_client, review, django_capture_on_commit_callbacks)
+    Document.objects.filter(pk=review.document_validation.document_id).update(status="uploaded")
+    DocumentValidation.objects.filter(pk=review.document_validation_id).update(flagged_reason="")
+
+    send_changes_requested_email_task(
+        str(review.document_validation.document_id), str(officer_user.id),
+    )
+
+    assert mailoutbox == []
+
+
+@pytest.mark.django_db
+def test_email_send_failure_log_has_only_the_error_class(caplog):
+    from vendors.services.email_service import EmailService
+
+    address = "private@vendor.test"
+    logger = logging.getLogger("vendors.email")
+    logger.addHandler(caplog.handler)
+    try:
+        with patch(SEND, side_effect=ValueError(f"rejected {address}")), \
+             pytest.raises(ValueError):
+            EmailService.send(subject="s", body="b", recipient=address)
+    finally:
+        logger.removeHandler(caplog.handler)
+
+    record = next(r for r in caplog.records if r.name == "vendors.email")
+    assert record.getMessage() == "Email send failed: ValueError"
+    assert record.exc_info is None
+    assert address not in str(record.__dict__)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("hours_left, reused", [(1, True), (-1, False)],
+                         ids=["unexpired", "expired"])
+def test_changes_requested_email_reuses_only_an_unexpired_upload_token(
+    officer_client, review, mailoutbox, django_capture_on_commit_callbacks,
+    hours_left, reused,
+):
+    vendor_id = review.document_validation.document.vendor_id
+    Vendor.objects.filter(pk=vendor_id).update(
+        upload_token="earlier-link-token",
+        upload_token_expires_at=timezone.now() + timedelta(hours=hours_left),
+    )
+
+    _request_changes(officer_client, review, django_capture_on_commit_callbacks)
+
+    vendor = Vendor.objects.get(pk=vendor_id)
+    [mail] = mailoutbox
+    assert (vendor.upload_token == "earlier-link-token") is reused
+    assert f"/upload/{vendor.upload_token}" in mail.body
+    assert vendor.upload_token_expires_at > timezone.now() + timedelta(hours=71)

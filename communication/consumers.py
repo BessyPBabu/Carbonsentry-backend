@@ -5,7 +5,11 @@ from datetime import datetime
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncWebsocketConsumer
 
+from .services import redeem_ws_ticket, verify_session_secret
+
 logger = logging.getLogger(__name__)
+
+CHAT_SUBPROTOCOL = "carbonsentry.chat"
 
 
 class ChatConsumer(AsyncWebsocketConsumer):
@@ -23,14 +27,15 @@ class ChatConsumer(AsyncWebsocketConsumer):
         params_raw = parse_qs(query_string)
         params = {k: v[0] for k, v in params_raw.items()}
 
-        jwt_token = params.get('token')
+        ticket = params.get('ticket')
         chat_token = params.get('chat_token')
+        subprotocol = None
 
-        if jwt_token:
+        if ticket:
             
-            user = await self._get_user_from_jwt(jwt_token)
+            user = await self._get_user_from_ticket(ticket, self.vendor_id)
             if not user:
-                logger.warning("ChatConsumer: invalid JWT on connect | vendor=%s", self.vendor_id)
+                logger.warning("ChatConsumer: invalid ticket on connect | vendor=%s", self.vendor_id)
                 await self.close(code=4001)
                 return
 
@@ -54,14 +59,23 @@ class ChatConsumer(AsyncWebsocketConsumer):
 
         elif chat_token:
             
+            offered = self.scope.get('subprotocols') or []
             token_obj = await self._get_valid_chat_token(chat_token, self.vendor_id)
-            if not token_obj:
+            self.session_secret = next(
+                (
+                    p for p in offered
+                    if token_obj and verify_session_secret(p, token_obj)
+                ),
+                None,
+            )
+            if CHAT_SUBPROTOCOL not in offered or not self.session_secret:
                 logger.warning(
-                    "ChatConsumer: invalid or expired chat token | vendor=%s token=%s",
-                    self.vendor_id, chat_token
+                    "ChatConsumer: invalid chat link or session | vendor=%s token=%s",
+                    self.vendor_id, chat_token[:8]
                 )
                 await self.close(code=4002)
                 return
+            subprotocol = CHAT_SUBPROTOCOL
 
             self.chat_token_id = token_obj.pk
             self.vendor_sender_name = await self._get_vendor_name(self.vendor_id)
@@ -75,7 +89,7 @@ class ChatConsumer(AsyncWebsocketConsumer):
 
         
         await self.channel_layer.group_add(self.group_name, self.channel_name)
-        await self.accept()
+        await self.accept(subprotocol=subprotocol)
 
         
         await self.send(text_data=json.dumps({
@@ -158,7 +172,12 @@ class ChatConsumer(AsyncWebsocketConsumer):
             'content': event['content'],
             'message_type': event['message_type'],
             'sender_type': event['sender_type'],
-            'sender_name': event['sender_name'],
+            # Vendors never learn which officer wrote, or their email
+            'sender_name': (
+                "Compliance Officer"
+                if self.sender_type == 'vendor' and event['sender_type'] == 'officer'
+                else event['sender_name']
+            ),
             'created_at': event['created_at'],
         }))
 
@@ -168,7 +187,10 @@ class ChatConsumer(AsyncWebsocketConsumer):
         if self.revoked:
             return True
         if self.sender_type == 'officer':
-            still_allowed = await self._is_active_officer(self.authenticated_user)
+            still_allowed = (
+                await self._is_active_officer(self.authenticated_user)
+                and await self._vendor_belongs_to_org(self.vendor_id, self.authenticated_user)
+            )
             code = 4001
         else:
             still_allowed, code = await self._is_chat_token_valid(), 4002
@@ -183,7 +205,10 @@ class ChatConsumer(AsyncWebsocketConsumer):
     def _is_chat_token_valid(self):
         from communication.models import ChatToken
         token = ChatToken.objects.filter(pk=self.chat_token_id).first()
-        return bool(token and token.is_valid)
+        return bool(
+            token and token.is_valid
+            and verify_session_secret(self.session_secret, token)
+        )
 
     @database_sync_to_async
     def _is_active_officer(self, user):
@@ -195,27 +220,27 @@ class ChatConsumer(AsyncWebsocketConsumer):
         return bool(current and not current.is_access_restricted)
 
     @database_sync_to_async
-    def _get_user_from_jwt(self, token_string):
-        try:
-            from rest_framework_simplejwt.tokens import AccessToken
-            from django.contrib.auth import get_user_model
-            User = get_user_model()
+    def _get_user_from_ticket(self, ticket, vendor_id):
+        from django.contrib.auth import get_user_model
+        User = get_user_model()
 
-            access_token = AccessToken(token_string)
-            user_id = access_token['user_id']
-            user = User.objects.get(id=user_id, is_active=True)
-            return None if user.is_access_restricted else user
-        except Exception as exc:
-            logger.debug("_get_user_from_jwt failed: %s", str(exc))
+        data = redeem_ws_ticket(ticket)
+        if not data or data['vendor_id'] != vendor_id:
             return None
+        user = User.objects.filter(pk=data['user_id'], is_active=True).first()
+        return None if not user or user.is_access_restricted else user
 
     @database_sync_to_async
     def _vendor_belongs_to_org(self, vendor_id, user):
         try:
+            from django.contrib.auth import get_user_model
             from vendors.models import Vendor
+            # Read the organization from the database, not the connect-time object
             return Vendor.objects.filter(
                 id=vendor_id,
-                organization=user.organization
+                organization_id__in=get_user_model().objects.filter(
+                    pk=user.pk
+                ).values('organization_id'),
             ).exists()
         except Exception:
             return False
@@ -242,7 +267,8 @@ class ChatConsumer(AsyncWebsocketConsumer):
         except ChatToken.DoesNotExist:
             return None
         except Exception as exc:
-            logger.exception("_get_valid_chat_token error: %s", str(exc))
+            # The error text can contain the token itself
+            logger.error("_get_valid_chat_token error: %s", type(exc).__name__)
             return None
 
     @database_sync_to_async
