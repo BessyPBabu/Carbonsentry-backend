@@ -3,7 +3,7 @@ from datetime import date
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Avg, F, Q
+from django.db.models import Avg, Exists, F, OuterRef, Q
 from django.http import Http404
 from django.utils import timezone
 from rest_framework import viewsets, status
@@ -21,6 +21,7 @@ from .serializers import (
     AIAuditLogSerializer,
     IndustryEmissionThresholdSerializer,
 )
+from .services.risk_calculator import expired_documents_q
 from .tasks import validate_document_async
 
 logger = logging.getLogger(__name__)
@@ -188,13 +189,21 @@ class VendorRiskProfileViewSet(viewsets.ReadOnlyModelViewSet):
                 organization=self.request.user.organization
             ).select_related("vendor", "vendor__industry")
 
+            from vendors.models import Document
+            qs = qs.annotate(has_expired_documents=Exists(
+                Document.objects.filter(
+                    expired_documents_q(timezone.localdate()), vendor_id=OuterRef("vendor_id"),
+                )
+            ))
+
             if risk_level := self.request.query_params.get("risk_level"):
-                qs = qs.filter(risk_level=risk_level)
+                levels = [v.strip() for v in risk_level.split(",") if v.strip()]
+                qs = qs.filter(risk_level__in=levels)
 
             if vendor_id := self.request.query_params.get("vendor"):
                 qs = qs.filter(vendor_id=vendor_id)
 
-            return qs.order_by(F("risk_score").desc(nulls_last=True))
+            return qs.order_by(F("risk_score").desc(nulls_last=True), "vendor__name", "id")
 
         except Exception:
             logger.exception("get_queryset: error for user %s", self.request.user.id)

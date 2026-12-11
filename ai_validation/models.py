@@ -172,6 +172,9 @@ class VendorRiskProfile(models.Model):
     
     avg_document_confidence = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
     
+    risk_explanation = models.JSONField(default=list, blank=True)
+    emission_history = models.JSONField(default=dict, blank=True)
+    
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     

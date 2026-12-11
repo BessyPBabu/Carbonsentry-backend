@@ -9,6 +9,7 @@ from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from accounts.permissions import IsOfficer, IsViewerReadOnly
+from ai_validation.services.risk_calculator import RiskCalculator
 from communication.models import ChatToken
 from vendors.models import Vendor, Document, Industry
 from vendors.services.email_jobs import EmailQueueError, get_job, queue_vendor_emails
@@ -326,6 +327,15 @@ class VendorDetailView(APIView):
                         add_required_documents(org, vendor)
             except IntegrityError:
                 return Response(DUPLICATE_EMAIL, status=status.HTTP_400_BAD_REQUEST)
+
+            if "industry" in changed:
+                # Reloaded so no cached industry, documents or audit markers carry over
+                vendor = Vendor.objects.select_related("industry").get(pk=vendor.pk)
+                try:
+                    RiskCalculator().calculate(vendor)
+                except Exception:
+                    logger.exception("vendors.updated | risk recalculation failed vendor=%s", vendor.id)
+                    vendor.refresh_from_db()
 
         logger.info("vendors.updated | vendor=%s fields=%s", vendor.id, changed)
         return Response(VendorDetailSerializer(vendor).data)
