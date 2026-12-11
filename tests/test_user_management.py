@@ -26,6 +26,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 
 from accounts.models import Organization, User
 from communication.routing import websocket_urlpatterns
+from communication.services import issue_ws_ticket
 from vendors.models import Industry, Vendor
 
 LOGIN_URL = "/api/accounts/auth/login/"
@@ -106,9 +107,9 @@ def chat_vendor(verified_org):
     )
 
 
-def ws_communicator(token, vendor):
+def ws_communicator(ticket, vendor):
     return WebsocketCommunicator(
-        URLRouter(websocket_urlpatterns), f"/ws/chat/{vendor.id}/?token={token}"
+        URLRouter(websocket_urlpatterns), f"/ws/chat/{vendor.id}/?ticket={ticket}"
     )
 
 
@@ -215,7 +216,7 @@ class TestInvite:
 @pytest.mark.django_db(transaction=True)
 def test_websocket_pending_user_connect_is_closed_4001(admin_client, chat_vendor):
     user = invite(admin_client, password=TEMP_PASSWORD)
-    token = RefreshToken.for_user(user).access_token
+    token = issue_ws_ticket(user, chat_vendor)
 
     async def run():
         communicator = ws_communicator(token, chat_vendor)
@@ -379,7 +380,7 @@ class TestDisable:
 def test_websocket_open_socket_user_disabled_is_closed_4001(
     officer_user, chat_vendor, direction
 ):
-    token = RefreshToken.for_user(officer_user).access_token
+    token = issue_ws_ticket(officer_user, chat_vendor)
 
     async def run():
         communicator = ws_communicator(token, chat_vendor)

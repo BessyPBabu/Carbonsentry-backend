@@ -16,13 +16,94 @@ def send_vendor_email_task(self, vendor_id: str, subject: str, body: str, recipi
     from vendors.services.email_service import EmailService
     try:
         EmailService.send(subject=subject, body=body, recipient=recipient)
-        logger.info("send_vendor_email_task: sent vendor=%s recipient=%s", vendor_id, recipient)
+        logger.info("send_vendor_email_task: sent vendor=%s", vendor_id)
+        return
     except Exception as exc:
-        logger.warning(
-            "send_vendor_email_task: retry vendor=%s attempt=%d — %s",
-            vendor_id, self.request.retries, exc,
+        error = type(exc).__name__
+
+    logger.warning(
+        "send_vendor_email_task: retry vendor=%s attempt=%d error=%s",
+        vendor_id, self.request.retries, error,
+    )
+    # Outside the except block so Celery cannot log the SMTP text (it names the recipient)
+    raise self.retry(exc=RuntimeError(error))
+
+
+@shared_task(bind=True, max_retries=3, default_retry_delay=60)
+def send_changes_requested_email_task(self, document_id: str, actor_id: str):
+    """Tell the vendor why a reviewer asked for a document again."""
+    from accounts.models import User
+    from audit_logs.services import log_action
+    from vendors.models import Document
+    from vendors.serializers.public_upload_serializers import is_uploadable, reviewer_reason
+    from vendors.services.email_service import EmailService
+    from vendors.services.upload_token_services import UploadTokenService
+
+    # Read now, not at queue time: the vendor may have re-uploaded since
+    document = (
+        Document.objects
+        .select_related("vendor__organization", "document_type", "validation")
+        .filter(pk=document_id)
+        .first()
+    )
+    reason = reviewer_reason(document) if document else ""
+    if not reason or not is_uploadable(document) or not document.vendor.contact_email:
+        logger.info("send_changes_requested_email_task: skipped doc=%s", document_id)
+        return
+
+    vendor = document.vendor
+    error = None
+    try:
+        # Keeps links the vendor already has working
+        token = UploadTokenService.reuse_or_generate(vendor)
+        EmailService.send(
+            subject=f"Changes requested — {document.document_type.name}",
+            body=_build_changes_requested_body(
+                vendor, document.document_type.name, reason,
+                f"{settings.FRONTEND_URL}/upload/{token}",
+            ),
+            recipient=vendor.contact_email,
         )
-        raise self.retry(exc=exc)
+    except Exception as exc:
+        error = type(exc).__name__
+
+    if error:
+        logger.warning(
+            "send_changes_requested_email_task: retry doc=%s attempt=%d error=%s",
+            document_id, self.request.retries, error,
+        )
+        # Outside the except block so the original text, which can name the
+        # recipient, is not carried into Celery's logs
+        raise self.retry(exc=RuntimeError(error))
+
+    log_action(
+        action="email_sent",
+        entity_type="Vendor",
+        entity_id=str(vendor.id),
+        organization=vendor.organization,
+        actor=User.objects.filter(id=actor_id, organization=vendor.organization).first(),
+        details={"name": vendor.name, "document_id": str(document.id)},
+    )
+    logger.info("send_changes_requested_email_task: sent doc=%s", document_id)
+
+
+def _build_changes_requested_body(vendor, document_type: str, reason: str, upload_link: str) -> str:
+    return f"""Dear {vendor.name} Team,
+
+Our compliance reviewer has asked for changes to a document you submitted.
+
+DOCUMENT:
+{document_type}
+
+REASON:
+{reason}
+
+UPLOAD LINK (valid 72 hours):
+{upload_link}
+
+Best regards,
+CarbonSentry Compliance Team
+""".strip()
 
 
 @shared_task(bind=True, max_retries=2)
@@ -148,16 +229,13 @@ def send_bulk_vendor_emails_task(self, campaign_data: dict):
                         actor=actor,
                         details={'name': vendor.name, 'campaign_id': str(campaign.id)},
                     )
-                    logger.info(
-                        "send_bulk_vendor_emails_task: sent vendor=%s email=%s",
-                        vendor.id, vendor.contact_email,
-                    )
+                    logger.info("send_bulk_vendor_emails_task: sent vendor=%s", vendor.id)
 
                 except Exception as exc:
                     record('failed')
                     logger.error(
-                        "send_bulk_vendor_emails_task: failed vendor=%s — %s",
-                        vendor.id, exc,
+                        "send_bulk_vendor_emails_task: failed vendor=%s error=%s",
+                        vendor.id, type(exc).__name__,
                     )
                     EmailDispatch.objects.create(
                         campaign=campaign,

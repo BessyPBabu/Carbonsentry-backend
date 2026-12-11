@@ -34,6 +34,7 @@ from ai_validation.models import (
 from audit_logs.models import AuditLog
 from communication.models import ChatToken, Message
 from communication.routing import websocket_urlpatterns
+from communication.services import issue_session_secret, issue_ws_ticket
 from reports.models import Report
 from vendors.models import Document, DocumentType, Industry, Vendor
 
@@ -179,6 +180,7 @@ UNIMPLEMENTED = {
     "own_session": (405, 405, 405, 405, 405, 401),
     "public": (405, 405, 405, 403, 405, 405),
     "open": (405, 405, 405, 405, 405, 405),     # pending may use /auth/*
+    "link_session": (405, 405, 405, 405, 405, 405),  # JWT is ignored entirely
 }
 # Org A data is legitimately visible to whoever holds the link token
 TOKEN_HOLDER_CLASSES = {"public", "open"}
@@ -284,6 +286,10 @@ endpoint(C + "/tokens/{chat_token_id}/revoke/", "officer",
          get=(officer_only(405), None), post=(officer_only(200, 404), {}))
 endpoint(C + "/validate/{chat_token}/", "public", get=(public(200), None))
 endpoint(C + "/verify-otp/", "public", post=(public(400), {}))
+endpoint(C + "/ws-ticket/", "officer",
+         get=(officer_only(405), None),
+         post=(officer_only(200, 404), {"vendor_id": "{vendor}"}))
+endpoint(C + "/vendor-history/{chat_token}/", "link_session", get=(public(403), None))
 
 # audit logs
 endpoint(L + "/", "member", get=(staff(200), None))
@@ -466,9 +472,9 @@ def test_chat_history_is_readable_by_officer_only(world, actor, status, expected
 
 
 def _socket(world, user):
-    token = RefreshToken.for_user(user).access_token
+    ticket = issue_ws_ticket(user, world.vendor)
     return WebsocketCommunicator(
-        URLRouter(websocket_urlpatterns), f"/ws/chat/{world.vendor.id}/?token={token}")
+        URLRouter(websocket_urlpatterns), f"/ws/chat/{world.vendor.id}/?ticket={ticket}")
 
 
 async def _send_and_collect(sender, listener):
@@ -687,7 +693,8 @@ def _vendor_socket(world):
     ChatToken.objects.filter(pk=world.chat_token.pk).update(otp_verified=True)
     return WebsocketCommunicator(
         URLRouter(websocket_urlpatterns),
-        f"/ws/chat/{world.vendor.id}/?chat_token={world.chat_token.token}")
+        f"/ws/chat/{world.vendor.id}/?chat_token={world.chat_token.token}",
+        subprotocols=["carbonsentry.chat", issue_session_secret(world.chat_token)[0]])
 
 
 @pytest.mark.django_db(transaction=True)

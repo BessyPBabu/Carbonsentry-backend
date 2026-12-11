@@ -23,3 +23,7 @@ class OtpVerifyRateThrottle(AnonRateThrottle):
 
 class TokenValidateRateThrottle(AnonRateThrottle):
     scope = "token_validate"
+
+
+class VendorHistoryRateThrottle(AnonRateThrottle):
+    scope = "vendor_history"

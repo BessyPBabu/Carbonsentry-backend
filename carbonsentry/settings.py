@@ -96,6 +96,7 @@ CORS_ALLOW_HEADERS = [
     'dnt',
     'origin',
     'user-agent',
+    'x-chat-session',
     'x-csrftoken',
     'x-requested-with',
 ]
@@ -207,6 +208,7 @@ REST_FRAMEWORK = {
         'resend_verification': '5/min',
         'otp_verify': '20/min',
         'token_validate': '30/min',
+        'vendor_history': '60/min',
     },
 }
 

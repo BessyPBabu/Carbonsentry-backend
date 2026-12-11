@@ -1,5 +1,6 @@
 import logging
 from datetime import date
+from functools import partial
 
 from django.conf import settings
 from django.db import transaction
@@ -26,6 +27,20 @@ from .services.risk_calculator import expired_documents_q
 from .tasks import validate_document_async
 
 logger = logging.getLogger(__name__)
+
+
+def _queue_changes_requested_email(document_id, actor_id):
+    """Best effort: the review decision stands even if the email cannot be queued."""
+    from vendors.services.email_tasks import send_changes_requested_email_task
+
+    try:
+        send_changes_requested_email_task.delay(str(document_id), str(actor_id))
+    except Exception as exc:
+        # Only the class name: SMTP error text can carry the vendor's address
+        logger.error(
+            "resolve: changes-requested email failed doc=%s error=%s",
+            document_id, type(exc).__name__,
+        )
 
 
 def _lock_open_review(review):
@@ -396,6 +411,12 @@ class ManualReviewQueueViewSet(viewsets.ReadOnlyModelViewSet):
                     # update() skips post_save, which would log validation_completed again
                     DocumentValidation.objects.filter(pk=validation.pk).update(
                         flagged_reason=reason, updated_at=validation.updated_at,
+                    )
+
+                # Without a reason there is nothing the vendor can re-upload
+                if decision == "needs_changes" and vendor_reason:
+                    transaction.on_commit(
+                        partial(_queue_changes_requested_email, doc.id, request.user.id)
                     )
 
             try:

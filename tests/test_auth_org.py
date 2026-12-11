@@ -19,6 +19,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from accounts.models import Organization, User
 from accounts.utils.email_verification import hash_token
 from communication.routing import websocket_urlpatterns
+from communication.services import issue_ws_ticket
 from vendors.models import Industry, Vendor
 
 LOGIN_URL = "/api/accounts/auth/login/"
@@ -551,12 +552,12 @@ def chat_vendor(verified_org):
 
 
 def ws_connect(user, vendor):
-    """Return (accepted, close_code) for an officer-style JWT connection."""
-    token = RefreshToken.for_user(user).access_token
+    """Return (accepted, close_code) for an officer-style ticket connection."""
+    ticket = issue_ws_ticket(user, vendor)
 
     async def run():
         communicator = WebsocketCommunicator(
-            URLRouter(websocket_urlpatterns), f"/ws/chat/{vendor.id}/?token={token}"
+            URLRouter(websocket_urlpatterns), f"/ws/chat/{vendor.id}/?ticket={ticket}"
         )
         accepted, detail = await communicator.connect()
         if accepted:
