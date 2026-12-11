@@ -304,12 +304,19 @@ class VendorDetailView(APIView):
 
         changed = [f for f, value in cleaned.items() if getattr(vendor, f) != value]
         if changed:
+            changes = {}
             for field in changed:
-                setattr(vendor, field, cleaned[field])
+                before, after = getattr(vendor, field), cleaned[field]
+                if field == "industry":
+                    changes[field] = {"before": before.name, "after": after.name}
+                else:
+                    changes[field] = {"before": before, "after": after}
+                setattr(vendor, field, after)
             update_fields = [*changed, "last_updated"]
             # Read by the vendor_updated audit signal
             vendor._audit_actor = request.user
             vendor._audit_changed_fields = changed
+            vendor._audit_changes = changes
             if "contact_email" in changed:
                 # Links already sent to the old address must stop working
                 vendor.upload_token = None

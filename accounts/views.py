@@ -1,5 +1,6 @@
 import logging
 from django.conf import settings
+from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework.views import APIView
@@ -25,6 +26,7 @@ from .tasks import (
     resend_verification_email_task,
 )
 from .utils.email_verification import hash_token, is_verification_token_valid
+from audit_logs.services import log_action
 
 logger = logging.getLogger("accounts.views")
 
@@ -256,7 +258,24 @@ class EditUserView(generics.RetrieveUpdateDestroyAPIView):
     def perform_destroy(self, instance):
         if instance.pk == self.request.user.pk:
             raise ValidationError({"error": "You cannot delete your own account"})
-        instance.delete()
+        details = {
+            "target_email": instance.email,
+            "full_name": instance.full_name,
+            "role": instance.role,
+            "is_active": instance.is_active,
+        }
+        user_id = str(instance.id)
+        with transaction.atomic():
+            instance.delete()
+            log_action(
+                action="user_deleted",
+                entity_type="User",
+                entity_id=user_id,
+                organization=self.request.user.organization,
+                actor=self.request.user,
+                request=self.request,
+                details=details,
+            )
 
 
 class ResetUserPasswordView(APIView):
@@ -277,6 +296,15 @@ class ResetUserPasswordView(APIView):
 
             queue_temp_password(user)
             user.refresh_from_db(fields=["email_status"])
+            log_action(
+                action="password_reset_by_admin",
+                entity_type="User",
+                entity_id=str(user.id),
+                organization=user.organization,
+                actor=request.user,
+                request=request,
+                details={"target_email": user.email, "email_status": user.email_status},
+            )
 
             logger.info(
                 "user.password_reset_by_admin | target_id=%s by_admin=%s email_status=%s",

@@ -2,6 +2,7 @@ import logging
 from django.db.models.signals import post_save, post_delete
 from django.dispatch import receiver
 
+from .context import AI
 from .services import log_action
 
 logger = logging.getLogger(__name__)
@@ -11,6 +12,7 @@ def _safe_connect():
     try:
         from vendors.models import Vendor, Document
         from ai_validation.models import DocumentValidation, ManualReviewQueue
+        from ai_validation.services.errors import error_category
 
         @receiver(post_save, sender=Vendor, weak=False)
         def on_vendor_save(sender, instance, created, **kwargs):
@@ -23,7 +25,14 @@ def _safe_connect():
             }
             if not created and update_fields and update_fields.issubset(system_only):
                 return
-            details = {'name': instance.name, 'industry': str(instance.industry)}
+            details = {
+                'vendor_id': str(instance.id),
+                'name': instance.name,
+                'industry': str(instance.industry),
+            }
+            changes = getattr(instance, '_audit_changes', None)
+            if changes and not created:
+                details['changes'] = changes
             changed = getattr(instance, '_audit_changed_fields', None)
             if changed:
                 details['changed_fields'] = changed
@@ -47,7 +56,7 @@ def _safe_connect():
                     entity_type='Vendor',
                     entity_id=str(instance.id),
                     organization=instance.organization,
-                    details={'name': instance.name},
+                    details={'vendor_id': str(instance.id), 'name': instance.name},
                 )
             except Exception:
                 logger.exception("on_vendor_delete: error for vendor=%s", instance.id)
@@ -65,6 +74,7 @@ def _safe_connect():
                     organization=instance.vendor.organization,
                     details={
                         'vendor': instance.vendor.name,
+                        'vendor_id': str(instance.vendor_id),
                         'document_type': str(instance.document_type),
                         'status': instance.status,
                     },
@@ -74,24 +84,35 @@ def _safe_connect():
 
         @receiver(post_save, sender=DocumentValidation, weak=False)
         def on_validation_save(sender, instance, created, **kwargs):
+            # The start is logged by the task. An outcome is the save that sets the status.
+            update_fields = kwargs.get('update_fields')
+            if created or (update_fields and 'status' not in update_fields):
+                return
+            action = {
+                'completed': 'validation_completed',
+                'failed': 'validation_failed',
+            }.get(instance.status)
+            if not action:
+                return
             try:
-                if created:
-                    action = 'validation_triggered'
-                elif instance.status == 'completed':
-                    action = 'validation_completed'
-                else:
-                    return
+                confidence = instance.overall_confidence
+                details = {
+                    'document_id': str(instance.document.id),
+                    'vendor_id':   str(instance.document.vendor_id),
+                    'status':      instance.status,
+                    'confidence':  None if confidence is None else str(confidence),
+                    'flagged':     instance.requires_manual_review,
+                }
+                if instance.status == 'failed':
+                    # Raw exception text can quote the document; log the short code only
+                    details['error'] = error_category(instance.error_message, 'system_error')
                 log_action(
                     action=action,
                     entity_type='DocumentValidation',
                     entity_id=str(instance.id),
                     organization=instance.document.vendor.organization,
-                    details={
-                        'document_id': str(instance.document.id),
-                        'status':      instance.status,
-                        'confidence':  str(instance.overall_confidence) if instance.overall_confidence else None,
-                        'flagged':     instance.requires_manual_review,
-                    },
+                    actor=AI,
+                    details=details,
                 )
             except Exception:
                 logger.exception("on_validation_save: error for validation=%s", instance.id)
@@ -116,6 +137,7 @@ def _safe_connect():
                         'decision':    instance.resolution_decision,
                         'document_id': str(instance.document_validation.document.id),
                         'vendor':      instance.document_validation.document.vendor.name,
+                        'vendor_id':   str(instance.document_validation.document.vendor_id),
                         'reviewer':    instance.assigned_to.email if instance.assigned_to else None,
                         'comment':     instance.reviewer_notes,
                     },

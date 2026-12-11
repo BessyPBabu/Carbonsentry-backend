@@ -35,6 +35,9 @@ from .services import (
     verify_session_secret,
 )
 
+from audit_logs.context import SYSTEM
+from audit_logs.services import log_action
+
 logger = logging.getLogger(__name__)
 
 
@@ -375,6 +378,20 @@ class VerifyOtpView(APIView):
         chat_token.save(update_fields=["otp_verified", "otp_attempts"])
         if first_verification:
             logger.info("otp.verified | vendor=%s", chat_token.vendor_id)
+            # The vendor is not a user; only their IP is taken from the request
+            log_action(
+                action="chat_started",
+                entity_type="ChatToken",
+                entity_id=str(chat_token.id),
+                organization=chat_token.vendor.organization,
+                actor=SYSTEM,
+                request=self.request,
+                details={
+                    "vendor": chat_token.vendor.name,
+                    "vendor_id": str(chat_token.vendor_id),
+                    "started_by": "vendor",
+                },
+            )
 
         session_secret, session_expires_at = issue_session_secret(chat_token)
         return Response({

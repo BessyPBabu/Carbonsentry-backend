@@ -10,6 +10,7 @@ from accounts.permissions import IsAdmin, IsOfficer, IsViewerReadOnly
 from .models import Report
 from .serializers import ApproveReportSerializer, GenerateReportSerializer, ReportSerializer
 from .services import PDFExporter, ReportGenerator
+from audit_logs.services import log_action
 
 logger = logging.getLogger(__name__)
 
@@ -88,8 +89,6 @@ class ReportViewSet(
 
     @action(detail=False, methods=["post"], url_path="generate")
     def generate(self, request):
-        from audit_logs.services import log_action
-
         serializer = GenerateReportSerializer(data=request.data)
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
@@ -153,6 +152,7 @@ class ReportViewSet(
                     'report_type': report_type,
                     'title':       data["title"],
                     'vendor':      vendor.name if vendor else None,
+                    **({'vendor_id': str(vendor.id)} if vendor else {}),
                 },
             )
 
@@ -171,8 +171,6 @@ class ReportViewSet(
 
     @action(detail=True, methods=["patch"], url_path="approve")
     def approve(self, request, pk=None):
-        from audit_logs.services import log_action
-
         report = self.get_object()
 
         if report.status == "approved":
@@ -207,6 +205,7 @@ class ReportViewSet(
                 'report_type': report.report_type,
                 'title':       report.title,
                 'notes':       report.approval_notes,
+                **({'vendor_id': str(report.vendor_id)} if report.vendor_id else {}),
             },
         )
 
@@ -246,6 +245,20 @@ class ReportViewSet(
             for c in report.title
         )[:50]
         filename = f"report_{safe_title}.pdf"
+
+        log_action(
+            action="report_downloaded",
+            entity_type="Report",
+            entity_id=str(report.id),
+            organization=request.user.organization,
+            actor=request.user,
+            request=request,
+            details={
+                "report_type": report.report_type,
+                "title": report.title,
+                **({"vendor_id": str(report.vendor_id)} if report.vendor_id else {}),
+            },
+        )
 
         response = HttpResponse(pdf_bytes, content_type="application/pdf")
         response["Content-Disposition"] = f'attachment; filename="{filename}"'

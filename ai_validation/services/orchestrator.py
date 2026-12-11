@@ -18,6 +18,8 @@ from .risk_calculator import RiskCalculator
 from .units import to_tonnes
 from .run_guard import StaleRun, current_run
 from .errors import AIServiceError
+from audit_logs.context import SYSTEM
+from audit_logs.services import log_action
 from ..models import DocumentValidation, ManualReviewQueue
 from ..constants import MIN_AUTO_APPROVE_CONFIDENCE, VALID_DOCUMENT_TYPES
 
@@ -386,6 +388,7 @@ class ValidationOrchestrator:
                     "status", "current_step", "completed_at", "total_processing_time_seconds"
                 ])
 
+                was_expired = document.status == "expired"
                 document.status = "flagged" if validation.requires_manual_review else "valid"
                 if _is_expired(metadata):
                     document.status = "expired"
@@ -396,6 +399,19 @@ class ValidationOrchestrator:
                     changed.append("expiry_date")
 
                 document.save(update_fields=changed)
+
+                if document.status == "expired" and not was_expired:
+                    log_action(
+                        action="document_expired",
+                        entity_type="Document",
+                        entity_id=str(document.id),
+                        organization=document.vendor.organization,
+                        actor=SYSTEM,
+                        details={
+                            "vendor_id": str(document.vendor_id),
+                            "expiry_date": str(document.expiry_date),
+                        },
+                    )
 
         except StaleRun:
             raise

@@ -10,6 +10,9 @@ from django.utils import timezone
 from django.utils.encoding import force_bytes
 from django.utils.http import urlsafe_base64_encode
 
+from audit_logs.context import SYSTEM
+from audit_logs.services import log_action
+
 from .models import Organization, User
 from .utils.email_verification import (
     generate_verification_token,
@@ -51,9 +54,23 @@ def _uid(user):
     return urlsafe_base64_encode(force_bytes(user.id))
 
 
+def _log_email(email_type, recipient, organization, entity):
+    """Record a sent account email; never the link or password it carried."""
+    log_action(
+        action="email_sent",
+        entity_type=type(entity).__name__,
+        entity_id=str(entity.pk),
+        organization=organization,
+        actor=SYSTEM,
+        details={"email_type": email_type, "recipient": recipient},
+    )
+
+
 def _deliver_invite(user):
     sent = send_user_welcome_email(user, account_token_generator.make_token(user), _uid(user))
     set_email_status(user.pk, User.EmailStatus.SENT if sent else User.EmailStatus.FAILED)
+    if sent:
+        _log_email("invite", user.email, user.organization, user)
 
 
 def queue_invite(user):
@@ -96,18 +113,29 @@ def send_temp_password_task(user_id):
     with transaction.atomic():
         user.save(update_fields=["password", "must_change_password", "email_status", "updated_at"])
         blacklist_user_tokens(user)
+    _log_email("temporary_password", user.email, user.organization, user)
 
 
 @shared_task(ignore_result=True)
-def send_forgot_password_task(email):
+def send_forgot_password_task(email, client_ip=None):
     user = User.objects.filter(email=email, is_active=True).first()
     if not user:
         return
+    log_action(
+        action="password_reset_requested",
+        entity_type="User",
+        entity_id=str(user.pk),
+        organization=user.organization,
+        actor=SYSTEM,
+        ip=client_ip,
+        details={"target_email": user.email},
+    )
     if user.role == User.Role.PENDING:
         _start_invite(user)
         _deliver_invite(user)
         return
-    send_forgot_password_email(user, account_token_generator.make_token(user), _uid(user))
+    if send_forgot_password_email(user, account_token_generator.make_token(user), _uid(user)):
+        _log_email("password_reset", user.email, user.organization, user)
 
 
 def _send_verification(organization):
@@ -116,6 +144,8 @@ def _send_verification(organization):
     organization.email_verification_sent_at = timezone.now()
     organization.save(update_fields=["email_verification_token", "email_verification_sent_at"])
     sent = send_organization_verification_email(organization, token)
+    if sent:
+        _log_email("verification", organization.primary_email, organization, organization)
     logger.info("org.verification_email | org_id=%s email_sent=%s", organization.id, sent)
 
 
@@ -139,4 +169,7 @@ def resend_verification_email_task(email):
 
 @shared_task(ignore_result=True)
 def send_account_exists_email_task(email):
-    send_account_exists_email(email)
+    if send_account_exists_email(email):
+        user = User.objects.select_related("organization").filter(email=email).first()
+        if user:
+            _log_email("account_exists", email, user.organization, user)

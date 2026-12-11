@@ -25,6 +25,8 @@ from .serializers import (
 )
 from .services.risk_calculator import expired_documents_q
 from .tasks import validate_document_async
+from audit_logs.context import SYSTEM
+from audit_logs.services import _get_ip, log_action
 
 logger = logging.getLogger(__name__)
 
@@ -122,7 +124,11 @@ class DocumentValidationViewSet(viewsets.ReadOnlyModelViewSet):
             return Response({"error": "Validation already in progress"}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
-            task = validate_document_async.delay(str(document_id))
+            task = validate_document_async.delay(
+                str(document_id),
+                triggered_by=str(request.user.id),
+                client_ip=_get_ip(request),
+            )
         except Exception:
             logger.exception("trigger_validation: failed to queue task for document %s", document_id)
             return Response({"error": "Failed to start validation"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -258,7 +264,7 @@ class VendorRiskProfileViewSet(viewsets.ReadOnlyModelViewSet):
         try:
             profile = self.get_object()
             from ai_validation.services.risk_calculator import RiskCalculator
-            updated = RiskCalculator().calculate(profile.vendor)
+            updated = RiskCalculator().calculate(profile.vendor, actor=request.user)
             logger.info("recalculate: done for vendor %s new_level=%s", profile.vendor.id, updated.risk_level)
             return Response(self.get_serializer(updated).data)
         except Http404:
@@ -385,9 +391,22 @@ class ManualReviewQueueViewSet(viewsets.ReadOnlyModelViewSet):
 
                 doc = review.document_validation.document
                 if decision == "approved":
+                    was_expired = doc.status == "expired"
                     expired = doc.expiry_date and doc.expiry_date < date.today()
                     doc.status = "expired" if expired else "valid"
                     doc.save(update_fields=["status"])
+                    if expired and not was_expired:
+                        log_action(
+                            action="document_expired",
+                            entity_type="Document",
+                            entity_id=str(doc.id),
+                            organization=request.user.organization,
+                            actor=SYSTEM,
+                            details={
+                                "vendor_id": str(doc.vendor_id),
+                                "expiry_date": str(doc.expiry_date),
+                            },
+                        )
                 elif decision == "rejected":
                     doc.status = "invalid"
                     doc.save(update_fields=["status"])

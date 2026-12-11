@@ -12,6 +12,28 @@ def visible_details(log, request):
     return {key: value for key, value in (log.details or {}).items() if key != "comment"}
 
 
+AI_ACTIONS = ("validation_completed", "validation_failed")
+
+
+def actor_email(log):
+    if log.actor:
+        return log.actor.email
+    stored = (log.details or {}).get("actor_email")
+    if stored:
+        return stored
+    return "AI" if log.action in AI_ACTIONS else "system"
+
+
+def actor_name(log):
+    if log.actor:
+        return log.actor.full_name or log.actor.email
+    details = log.details or {}
+    stored = details.get("actor_name") or details.get("actor_email")
+    if stored:
+        return stored
+    return "AI" if log.action in AI_ACTIONS else "System"
+
+
 class AuditLogSerializer(serializers.ModelSerializer):
     actor_email = serializers.SerializerMethodField()
     actor_name  = serializers.SerializerMethodField()
@@ -30,9 +52,7 @@ class AuditLogSerializer(serializers.ModelSerializer):
         return visible_details(obj, self.context.get("request"))
 
     def get_actor_email(self, obj):
-        return obj.actor.email if obj.actor else "system"
+        return actor_email(obj)
 
     def get_actor_name(self, obj):
-        if not obj.actor:
-            return "System"
-        return obj.actor.full_name or obj.actor.email
+        return actor_name(obj)

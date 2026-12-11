@@ -5,6 +5,9 @@ from datetime import datetime
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncWebsocketConsumer
 
+from audit_logs.context import client_context
+from audit_logs.services import scope_ip
+
 from .services import redeem_ws_ticket, verify_session_secret
 
 logger = logging.getLogger(__name__)
@@ -288,14 +291,16 @@ class ChatConsumer(AsyncWebsocketConsumer):
 
             vendor = Vendor.objects.get(id=vendor_id)
 
-            msg = Message.objects.create(
-                vendor=vendor,
-                message_type=message_type,
-                sender_type=sender_type,
-                sender=user if sender_type == 'officer' else None,
-                vendor_sender_name=vendor_sender_name if sender_type == 'vendor' else '',
-                content=content,
-            )
+            # Gives the message's audit entry the socket's client IP
+            with client_context(ip=scope_ip(self.scope)):
+                msg = Message.objects.create(
+                    vendor=vendor,
+                    message_type=message_type,
+                    sender_type=sender_type,
+                    sender=user if sender_type == 'officer' else None,
+                    vendor_sender_name=vendor_sender_name if sender_type == 'vendor' else '',
+                    content=content,
+                )
 
             sender_name = (
                 (user.full_name or user.email) if sender_type == 'officer'

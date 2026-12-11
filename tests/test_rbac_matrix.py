@@ -295,6 +295,7 @@ endpoint(C + "/vendor-history/{chat_token}/", "link_session", get=(public(403), 
 endpoint(L + "/", "member", get=(staff(200), None))
 endpoint(L + "/export_csv/", "member", get=(staff(200), None))
 endpoint(L + "/action_choices/", "member", get=(staff(200), None))
+endpoint(L + "/actors/", "member", get=(staff(200), None))
 endpoint(L + "/{audit}/", "member", get=(staff(200, 404), None))
 
 # reports

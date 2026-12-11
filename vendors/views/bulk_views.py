@@ -72,7 +72,7 @@ class VendorBulkUploadView(APIView):
         emails_queued = email_job_id is not None
 
         log_action(
-            action='vendor_created',
+            action='bulk_upload_completed',
             entity_type='VendorBulkUpload',
             entity_id=str(bulk_upload.id),
             organization=org,
