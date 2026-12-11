@@ -2,6 +2,7 @@ from rest_framework import serializers
 from vendors.models import Document
 from django.urls import reverse
 from ai_validation.models import DocumentValidation
+from .public_upload_serializers import reupload_requested
 
 
 class DocumentListSerializer(serializers.ModelSerializer):
@@ -48,6 +49,7 @@ class DocumentListSerializer(serializers.ModelSerializer):
                 'current_step': validation.current_step,
                 'overall_confidence': float(validation.overall_confidence) if validation.overall_confidence else None,
                 'requires_manual_review': validation.requires_manual_review,
+                'reupload_requested': reupload_requested(obj),
                 'metadata': None,
             }
             try:

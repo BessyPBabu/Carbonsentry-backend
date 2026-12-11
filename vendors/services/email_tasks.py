@@ -29,6 +29,7 @@ def send_vendor_email_task(self, vendor_id: str, subject: str, body: str, recipi
 def send_bulk_vendor_emails_task(self, campaign_data: dict):
     
     from vendors.models import Vendor, Document
+    from vendors.serializers.public_upload_serializers import uploadable_q
     from vendors.services.upload_token_services import UploadTokenService
     from vendors.services.email_service import EmailService
     from vendors.models import EmailCampaign, EmailDispatch
@@ -99,7 +100,7 @@ def send_bulk_vendor_emails_task(self, campaign_data: dict):
             )
 
             for vendor in vendor_list:
-                pending_docs = Document.objects.filter(vendor=vendor, status__in=('pending', 'invalid', 'expired'))
+                pending_docs = Document.objects.filter(uploadable_q(), vendor=vendor)
                 if document_ids:
                     pending_docs = pending_docs.filter(id__in=document_ids)
 

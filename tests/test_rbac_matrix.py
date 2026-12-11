@@ -269,7 +269,7 @@ endpoint(AI + "/manual-reviews/{review}/assign/", "officer",
          post=((403, 200, 403, 403, 404, 401), {}))
 endpoint(AI + "/manual-reviews/{review}/resolve/", "officer",
          get=(officer_only(405), None),
-         post=((403, 200, 403, 403, 404, 401), {"decision": "approved"}))
+         post=((403, 200, 403, 403, 404, 401), {"decision": "approved", "notes": "ok"}))
 endpoint(AI + "/monitoring/", "admin", get=(admin_only(200), None))
 endpoint(AI + "/emissions-overview/", "member", get=(staff(200), None))
 endpoint(AI + "/thresholds/", "member", get=(everyone(200), None))
@@ -553,7 +553,7 @@ def test_recalculate_risk_for_other_org_profile_returns_404_without_calculating(
 def test_review_action_on_other_org_review_returns_404_and_leaves_it_pending(world, action):
     response = _client(world.users["outsider"]).post(
         f"{AI}/manual-reviews/{world.review.id}/{action}/",
-        {"decision": "approved"}, format="json")
+        {"decision": "approved", "notes": "Checked"}, format="json")
 
     assert response.status_code == 404
     world.review.refresh_from_db()

@@ -1041,7 +1041,7 @@ class TestAIMonitoringView:
         assert total == DocumentValidation.objects.count()
 
     def test_rejected_review_counts_as_invalid_only(self, admin_client, officer_client, flagged_validation, review_item):
-        res = officer_client.post(review_resolve_url(review_item.id), {"decision": "rejected"}, format="json")
+        res = officer_client.post(review_resolve_url(review_item.id), {"decision": "rejected", "notes": "Checked"}, format="json")
         assert res.status_code == 200
         metrics = admin_client.get(MONITORING_URL).data["metrics"]
         assert metrics["validations_invalid"] == 1
@@ -1049,7 +1049,7 @@ class TestAIMonitoringView:
         assert metrics["validations_valid"] == 0
 
     def test_approved_review_counts_as_valid_only(self, admin_client, officer_client, flagged_validation, review_item):
-        officer_client.post(review_resolve_url(review_item.id), {"decision": "approved"}, format="json")
+        officer_client.post(review_resolve_url(review_item.id), {"decision": "approved", "notes": "Checked"}, format="json")
         metrics = admin_client.get(MONITORING_URL).data["metrics"]
         assert metrics["validations_valid"] == 1
         assert metrics["validations_review"] == 0
@@ -1433,7 +1433,7 @@ class TestManualReviewQueueViewSet:
         original_status = doc.status
         viewer_client.post(
             review_resolve_url(review_item.id),
-            {"decision": "approved"},
+            {"decision": "approved", "notes": "Checked"},
             format="json",
         )
         doc.refresh_from_db()
@@ -1443,7 +1443,7 @@ class TestManualReviewQueueViewSet:
         doc = review_item.document_validation.document
         officer_client.post(
             review_resolve_url(review_item.id),
-            {"decision": "approved"},
+            {"decision": "approved", "notes": "Checked"},
             format="json",
         )
         doc.refresh_from_db()
@@ -1474,7 +1474,7 @@ class TestManualReviewQueueViewSet:
     def test_resolve_sets_resolved_at_timestamp(self, officer_client, review_item):
         officer_client.post(
             review_resolve_url(review_item.id),
-            {"decision": "approved"},
+            {"decision": "approved", "notes": "Checked"},
             format="json",
         )
         review_item.refresh_from_db()
@@ -1483,7 +1483,7 @@ class TestManualReviewQueueViewSet:
     def test_resolve_assigns_reviewer(self, officer_client, review_item, officer_user):
         officer_client.post(
             review_resolve_url(review_item.id),
-            {"decision": "approved"},
+            {"decision": "approved", "notes": "Checked"},
             format="json",
         )
         review_item.refresh_from_db()

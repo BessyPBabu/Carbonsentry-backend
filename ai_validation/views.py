@@ -13,6 +13,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from accounts.permissions import IsAdmin, IsOfficer, IsViewerReadOnly
+from .constants import MAX_VENDOR_REASON_LENGTH, REVIEWER_REASON_PREFIX
 from .models import DocumentValidation, VendorRiskProfile, ManualReviewQueue, AIAuditLog, IndustryEmissionThreshold
 from .serializers import (
     DocumentValidationSerializer,
@@ -276,7 +277,8 @@ class ManualReviewQueueViewSet(viewsets.ReadOnlyModelViewSet):
             )
 
             if s := self.request.query_params.get("status"):
-                qs = qs.filter(status=s)
+                statuses = [v.strip() for v in s.split(",") if v.strip()]
+                qs = qs.filter(status__in=statuses)
 
             if p := self.request.query_params.get("priority"):
                 qs = qs.filter(priority=p)
@@ -331,6 +333,25 @@ class ManualReviewQueueViewSet(viewsets.ReadOnlyModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        notes = notes.strip() if isinstance(notes, str) else ""
+        if not notes and decision != "needs_changes":
+            return Response(
+                {"error": "A comment in notes is required to approve or reject"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        vendor_reason = request.data.get("vendor_reason")
+        if vendor_reason is not None and not isinstance(vendor_reason, str):
+            return Response(
+                {"error": "vendor_reason must be a string"}, status=status.HTTP_400_BAD_REQUEST,
+            )
+        vendor_reason = (vendor_reason or "").strip()
+        if len(vendor_reason) > MAX_VENDOR_REASON_LENGTH:
+            return Response(
+                {"error": f"vendor_reason must be {MAX_VENDOR_REASON_LENGTH} characters or fewer"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         try:
             review = self.get_object()
             with transaction.atomic():
@@ -339,18 +360,43 @@ class ManualReviewQueueViewSet(viewsets.ReadOnlyModelViewSet):
                     return _already_resolved()
                 review.resolution_decision = decision
                 review.reviewer_notes = notes
-                review.status = "resolved"
                 review.assigned_to = request.user
-                review.resolved_at = timezone.now()
+                if decision == "needs_changes":
+                    review.status = "in_progress"
+                else:
+                    review.status = "resolved"
+                    review.resolved_at = timezone.now()
                 review.save()
 
                 doc = review.document_validation.document
                 if decision == "approved":
                     expired = doc.expiry_date and doc.expiry_date < date.today()
                     doc.status = "expired" if expired else "valid"
+                    doc.save(update_fields=["status"])
                 elif decision == "rejected":
                     doc.status = "invalid"
-                doc.save(update_fields=["status"])
+                    doc.save(update_fields=["status"])
+                elif vendor_reason and doc.status == "valid":
+                    # The vendor can only re-upload a document that is not valid
+                    doc.status = "flagged"
+                    doc.save(update_fields=["status"])
+
+                validation = review.document_validation
+                reason = None
+                if vendor_reason and decision != "approved":
+                    # ';' separates reason codes
+                    reason = REVIEWER_REASON_PREFIX + vendor_reason.replace(";", ",")
+                elif decision != "needs_changes":
+                    # Withdraw the text an earlier needs_changes showed the vendor
+                    if validation.flagged_reason.startswith(REVIEWER_REASON_PREFIX):
+                        reason = review.reason
+                if reason is not None:
+                    validation.flagged_reason = reason
+                    validation.updated_at = timezone.now()
+                    # update() skips post_save, which would log validation_completed again
+                    DocumentValidation.objects.filter(pk=validation.pk).update(
+                        flagged_reason=reason, updated_at=validation.updated_at,
+                    )
 
             try:
                 from ai_validation.services.risk_calculator import RiskCalculator

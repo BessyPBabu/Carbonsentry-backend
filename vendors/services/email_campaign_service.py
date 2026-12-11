@@ -6,6 +6,7 @@ from django.conf import settings
 from django.db import transaction
 
 from vendors.models import Document, Vendor, EmailCampaign, EmailDispatch
+from vendors.serializers.public_upload_serializers import uploadable_q
 from vendors.services.upload_token_services import UploadTokenService
 from vendors.services.email_service import EmailService
 
@@ -53,11 +54,8 @@ class EmailCampaignService:
             )
 
             for vendor in vendor_list:
-                # Include pending, invalid, and expired documents
-                pending_docs = Document.objects.filter(
-                    vendor=vendor,
-                    status__in=('pending', 'invalid', 'expired'),
-                )
+                # Everything the vendor may upload right now
+                pending_docs = Document.objects.filter(uploadable_q(), vendor=vendor)
 
                 if not pending_docs.exists():
                     logger.info(

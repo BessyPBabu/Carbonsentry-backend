@@ -194,6 +194,7 @@ EXPORTER_READS: Dict[str, FrozenSet[str]] = {
     }),
     "document_details": frozenset({
         "document_type", "document_status", "confidence", "co2_extracted", "assurance_met",
+        "flagged_reasons",
     }),
     "scope_emissions": frozenset({"total_co2_tonnes", "risk_score", "exceeds_threshold"}),
     "regulatory_risk_exposure": frozenset({"regulation", "status", "detail", "financial_exposure"}),

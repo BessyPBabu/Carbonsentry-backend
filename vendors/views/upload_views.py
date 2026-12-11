@@ -12,8 +12,11 @@ from rest_framework.exceptions import ValidationError
 from django.http import Http404
 from vendors.models import Document, Vendor
 from vendors.serializers.public_upload_serializers import (
-    UPLOADABLE_STATUSES,
+    REUPLOAD_STATUSES,
     VendorPublicUploadSerializer,
+    is_uploadable,
+    reviewer_reason,
+    uploadable_q,
 )
 from ai_validation.models import DocumentValidation
 from ai_validation.services.reset import reset_validation
@@ -40,6 +43,10 @@ _DEFAULT_REJECTION = "The document was not accepted. Please upload a corrected v
 
 
 def _rejection_reason(document):
+    if document.status == "pending":
+        return None
+    if reason := reviewer_reason(document):
+        return reason
     if document.status != "invalid":
         return None
     validation = getattr(document, "validation", None)
@@ -74,8 +81,8 @@ class VendorPublicUploadView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             pending_docs = Document.objects.filter(
+                uploadable_q(),
                 vendor=vendor,
-                status__in=UPLOADABLE_STATUSES,
             ).select_related('document_type', 'validation')
 
             logger.info(
@@ -95,7 +102,7 @@ class VendorPublicUploadView(APIView):
                         "id": str(doc.id),
                         "document_type": doc.document_type.name,
                         "document_type_id": str(doc.document_type.id),
-                        "status": doc.status,
+                        "status": "needs_changes" if doc.status in REUPLOAD_STATUSES else doc.status,
                         "rejection_reason": _rejection_reason(doc),
                         "expiry_date": doc.expiry_date.isoformat() if doc.expiry_date else None,
                     }
@@ -165,7 +172,7 @@ class VendorPublicUploadView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
             document = Document.objects.filter(
-                id=document_id, vendor=vendor, status__in=UPLOADABLE_STATUSES,
+                uploadable_q(), id=document_id, vendor=vendor,
             ).first()
             if document is None:
                 logger.warning(
@@ -185,10 +192,11 @@ class VendorPublicUploadView(APIView):
                 document = (
                     Document.objects.select_for_update(of=("self",))
                     .select_related("document_type")
-                    .filter(id=document_id, vendor=vendor, status__in=UPLOADABLE_STATUSES)
+                    .filter(id=document_id, vendor=vendor)
                     .first()
                 )
-                if document is None:
+                # Checked after the lock: filtering on the joined reason could read it stale
+                if document is None or not is_uploadable(document):
                     return not_found
                 serializer.save(document)
                 validation = DocumentValidation.objects.filter(document=document).first()
@@ -234,8 +242,8 @@ class VendorPublicUploadView(APIView):
                 }
             )
             remaining_pending = Document.objects.filter(
+                uploadable_q(),
                 vendor=vendor,
-                status__in=UPLOADABLE_STATUSES,
             ).exists()
 
             if not remaining_pending:

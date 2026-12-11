@@ -16,7 +16,7 @@ from ai_validation.models import DocumentValidation, ManualReviewQueue
 from communication.models import ChatToken, Message
 from vendors.models import Document, Vendor
 from .models import AuditLog
-from .serializers import AuditLogSerializer
+from .serializers import AuditLogSerializer, visible_details
 
 logger = logging.getLogger(__name__)
 
@@ -123,7 +123,7 @@ class AuditLogViewSet(viewsets.ReadOnlyModelViewSet):
                     log.get_action_display(),
                     log.entity_type,
                     log.entity_id,
-                    str(log.details),
+                    str(visible_details(log, request)),
                     log.ip_address or "",
                 ])
 

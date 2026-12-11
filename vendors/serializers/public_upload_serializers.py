@@ -1,13 +1,41 @@
 import os
 
 from django.conf import settings
-from django.db.models import Max
+from django.db.models import Max, Q
 from django.utils import timezone
 from rest_framework import serializers
 
+from ai_validation.constants import REVIEWER_REASON_PREFIX
 from vendors.services.file_types import ALLOWED_EXTENSIONS, MIME_EXTENSIONS, sniff_mime
 
 UPLOADABLE_STATUSES = ("pending", "invalid", "expired")
+# Uploadable only when a reviewer has given the vendor a reason
+REUPLOAD_STATUSES = ("flagged", "uploaded")
+
+
+def reviewer_reason(document):
+    """The reviewer's vendor-facing text, or "" when there is none."""
+    validation = getattr(document, "validation", None)
+    reason = validation.flagged_reason if validation else ""
+    if not reason.startswith(REVIEWER_REASON_PREFIX):
+        return ""
+    return reason.removeprefix(REVIEWER_REASON_PREFIX)
+
+
+def reupload_requested(document):
+    return document.status in REUPLOAD_STATUSES and bool(reviewer_reason(document))
+
+
+def is_uploadable(document):
+    return document.status in UPLOADABLE_STATUSES or reupload_requested(document)
+
+
+def uploadable_q():
+    """is_uploadable() as a Document filter."""
+    return Q(status__in=UPLOADABLE_STATUSES) | Q(
+        status__in=REUPLOAD_STATUSES,
+        validation__flagged_reason__startswith=REVIEWER_REASON_PREFIX,
+    )
 
 
 class VendorPublicUploadSerializer(serializers.Serializer):
@@ -34,7 +62,7 @@ class VendorPublicUploadSerializer(serializers.Serializer):
     def validate(self, attrs):
         document = self.context["document"]
 
-        if document.status not in UPLOADABLE_STATUSES:
+        if not is_uploadable(document):
             raise serializers.ValidationError("Upload not allowed for this document.")
 
         expiry_date = attrs.get('expiry_date')

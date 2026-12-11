@@ -69,7 +69,7 @@ def test_resolved_review_cannot_be_acted_on(officer_client, document, action):
 
     res = officer_client.post(
         f"/api/ai-validation/manual-reviews/{review.id}/{action}/",
-        {"decision": "approved"}, format="json",
+        {"decision": "approved", "notes": "Checked"}, format="json",
     )
 
     assert res.status_code == 409

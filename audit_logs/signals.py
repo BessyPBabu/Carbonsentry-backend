@@ -98,7 +98,12 @@ def _safe_connect():
 
         @receiver(post_save, sender=ManualReviewQueue, weak=False)
         def on_review_save(sender, instance, created, **kwargs):
-            if instance.status != 'resolved':
+            # needs_changes leaves the item open; assign() saves with update_fields
+            needs_changes = (
+                instance.resolution_decision == 'needs_changes'
+                and not kwargs.get('update_fields')
+            )
+            if instance.status != 'resolved' and not needs_changes:
                 return
             try:
                 log_action(
@@ -106,11 +111,13 @@ def _safe_connect():
                     entity_type='ManualReviewQueue',
                     entity_id=str(instance.id),
                     organization=instance.document_validation.document.vendor.organization,
+                    actor=instance.assigned_to,
                     details={
                         'decision':    instance.resolution_decision,
                         'document_id': str(instance.document_validation.document.id),
                         'vendor':      instance.document_validation.document.vendor.name,
                         'reviewer':    instance.assigned_to.email if instance.assigned_to else None,
+                        'comment':     instance.reviewer_notes,
                     },
                 )
             except Exception:
