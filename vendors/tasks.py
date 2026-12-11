@@ -57,9 +57,19 @@ def expire_overdue_documents(batch_size=EXPIRY_BATCH_SIZE):
                 organization=_organization(organizations, row['vendor__organization_id']),
             )
 
+    # Documents that entered the 30 or 90 day warning window today change the score
+    entering_window = set(
+        Document.objects.filter(
+            status__in=EXPIRABLE_STATUSES,
+            expiry_date__in=[today + timedelta(days=29), today + timedelta(days=89)],
+        ).values_list('vendor_id', flat=True)
+    )
+
     recalculated = 0
     calculator = RiskCalculator()
-    for vendor in Vendor.objects.filter(id__in=affected_vendor_ids).select_related('industry'):
+    for vendor in Vendor.objects.filter(
+        id__in=affected_vendor_ids | entering_window,
+    ).select_related('industry'):
         try:
             calculator.calculate(vendor)
             recalculated += 1
@@ -67,7 +77,8 @@ def expire_overdue_documents(batch_size=EXPIRY_BATCH_SIZE):
             logger.exception("expire_overdue_documents: risk recalculation failed for vendor %s", vendor.id)
 
     logger.info(
-        "expire_overdue_documents: expired=%d vendors_recalculated=%d", expired, recalculated,
+        "expire_overdue_documents: expired=%d vendors_recalculated=%d entering_window=%d",
+        expired, recalculated, len(entering_window),
     )
     return {'expired': expired, 'vendors_recalculated': recalculated}
 
