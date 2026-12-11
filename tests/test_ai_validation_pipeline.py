@@ -375,7 +375,7 @@ def test_resolve_approving_past_expiry_review_gives_expired(officer_client, docu
 
     response = officer_client.post(
         f"/api/ai-validation/manual-reviews/{review.id}/resolve/",
-        {"decision": "approved"}, format="json",
+        {"decision": "approved", "notes": "Checked"}, format="json",
     )
 
     document.refresh_from_db()

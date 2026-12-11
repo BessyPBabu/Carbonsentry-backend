@@ -4,6 +4,7 @@ from decimal import Decimal
 from xml.sax.saxutils import escape as _xml_escape
 from django.db.models import Avg, Count, Q, Sum
 
+from ai_validation.constants import REVIEWER_REASON_PREFIX
 from reports.compliance_engine import generate_vendor_compliance_report
 from reports.schema import resolve_recommendations
 
@@ -431,6 +432,15 @@ class PDFExporter:
                 for d in doc_details
             ]
             elements += self._data_table(headers, rows)
+            reviewer_reasons = [
+                f"{d.get('document_type', '—')}: {reason}"
+                for d in doc_details
+                # A reviewer reason is the whole string, so only the first part can be one
+                for reason in (d.get('flagged_reasons') or [])[:1]
+                if reason.startswith(REVIEWER_REASON_PREFIX)
+            ]
+            if reviewer_reasons:
+                elements += self._bullet_list(reviewer_reasons)
 
         em = data.get('scope_emissions', {})
         elements += self._section_heading("Emission Data")

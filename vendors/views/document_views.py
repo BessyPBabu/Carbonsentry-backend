@@ -15,6 +15,7 @@ from vendors.serializers.document_serializers import (
     DocumentDetailSerializer,
     DocumentListSerializer,
 )
+from vendors.serializers.public_upload_serializers import UPLOADABLE_STATUSES, is_uploadable
 from vendors.services.email_jobs import EmailQueueError, get_job, queue_vendor_emails
 
 logger = logging.getLogger("vendors.document_views")
@@ -155,7 +156,8 @@ class DocumentResendLinkView(APIView):
     """
     POST /api/vendors/documents/<uuid>/resend-link/
 
-    Allowed statuses: pending, invalid, expired
+    Allowed statuses: pending, invalid, expired, and flagged/uploaded when a
+    reviewer asked for a re-upload (validation.reupload_requested)
     The email is queued like a campaign and names only this document. The
     document keeps its status and file until the vendor uploads a replacement.
 
@@ -179,14 +181,14 @@ class DocumentResendLinkView(APIView):
             )
 
         # ── Status guard ──────────────────────────────────────────────────
-        resendable = ('pending', 'invalid', 'expired')
-        if doc.status not in resendable:
+        if not is_uploadable(doc):
             return Response(
                 {
                     'error': (
                         f'Cannot resend upload link for a document '
                         f'with status "{doc.status}". '
-                        f'Only {resendable} documents can be resent.'
+                        f'Only {UPLOADABLE_STATUSES} documents, or ones a reviewer asked '
+                        f'to be re-uploaded, can be resent.'
                     )
                 },
                 status=status.HTTP_400_BAD_REQUEST,

@@ -4,6 +4,10 @@ MAX_RETRY_ATTEMPTS = 2
 # "processing" for longer than the hard time limit plus retry countdowns means a lost task
 STALE_PROCESSING_SECONDS = 600
 
+# Marks a flagged_reason written by a reviewer for the vendor to read
+REVIEWER_REASON_PREFIX = "Reviewer reason: "
+MAX_VENDOR_REASON_LENGTH = 500
+
 # Celery task wall-clock limits (seconds)
 TASK_SOFT_TIME_LIMIT = 180
 TASK_HARD_TIME_LIMIT = 220

@@ -331,7 +331,7 @@ def test_review_resolution_updates_explanation(officer_client, vendor, decision,
 
     response = officer_client.post(
         f"/api/ai-validation/manual-reviews/{review.id}/resolve/",
-        {"decision": decision}, format="json",
+        {"decision": decision, "notes": "Checked"}, format="json",
     )
 
     assert response.status_code == 200
