@@ -21,6 +21,7 @@ from vendors.serializers.public_upload_serializers import (
 from ai_validation.models import DocumentValidation
 from ai_validation.services.reset import reset_validation
 from ai_validation.services.risk_calculator import RiskCalculator
+from audit_logs.context import SYSTEM
 from audit_logs.services import log_action
 from ai_validation.tasks import validate_document_async
 
@@ -217,9 +218,12 @@ class VendorPublicUploadView(APIView):
                 entity_type="Document",
                 entity_id=str(document.id),
                 organization=vendor.organization,
+                # Uploaded through the vendor's link, never by a signed-in user
+                actor=SYSTEM,
                 request=request,
                 details={
                     "vendor_id": str(vendor.id),
+                    "uploaded_by": "vendor",
                     "file_name": document.file_name,
                     "version": version,
                 },

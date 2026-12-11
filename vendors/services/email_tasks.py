@@ -4,6 +4,8 @@ import time
 from celery import shared_task
 from django.conf import settings
 
+from audit_logs.context import SYSTEM
+
 logger = logging.getLogger(__name__)
 
 # Mailtrap sandbox allows ~3 emails/second on free plan.
@@ -81,8 +83,8 @@ def send_changes_requested_email_task(self, document_id: str, actor_id: str):
         entity_type="Vendor",
         entity_id=str(vendor.id),
         organization=vendor.organization,
-        actor=User.objects.filter(id=actor_id, organization=vendor.organization).first(),
-        details={"name": vendor.name, "document_id": str(document.id)},
+        actor=User.objects.filter(id=actor_id, organization=vendor.organization).first() or SYSTEM,
+        details={"vendor_id": str(vendor.id), "name": vendor.name, "document_id": str(document.id)},
     )
     logger.info("send_changes_requested_email_task: sent doc=%s", document_id)
 
@@ -226,8 +228,12 @@ def send_bulk_vendor_emails_task(self, campaign_data: dict):
                         entity_type='Vendor',
                         entity_id=str(vendor.id),
                         organization=organization,
-                        actor=actor,
-                        details={'name': vendor.name, 'campaign_id': str(campaign.id)},
+                        actor=actor or SYSTEM,
+                        details={
+                            'vendor_id': str(vendor.id),
+                            'name': vendor.name,
+                            'campaign_id': str(campaign.id),
+                        },
                     )
                     logger.info("send_bulk_vendor_emails_task: sent vendor=%s", vendor.id)
 

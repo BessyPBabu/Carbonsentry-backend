@@ -26,6 +26,8 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
+from audit_logs.context import SYSTEM
+from audit_logs.services import log_action
 from ..models import IndustryEmissionThreshold, VendorRiskProfile
 from ..constants import DEFAULT_THRESHOLDS, MIN_AUTO_APPROVE_CONFIDENCE
 from .emissions import select_emission_documents
@@ -87,9 +89,18 @@ def _rule(code, points, message):
     return {'rule': code, 'points': round(float(points), 2), 'message': message}
 
 
+def _score_summary(profile):
+    score = profile.risk_score
+    return {
+        'risk_score': None if score is None else float(score),
+        'risk_level': profile.risk_level,
+    }
+
+
 class RiskCalculator:
 
-    def calculate(self, vendor):
+    def calculate(self, vendor, actor=None):
+        """actor: the user who asked for it; automatic recalculations have none."""
         from vendors.models import Document
 
         logger.info("calculate: starting for vendor %s", vendor.id)
@@ -102,7 +113,25 @@ class RiskCalculator:
         with transaction.atomic():
             # Locked before reading so concurrent runs cannot overwrite history
             risk_profile = VendorRiskProfile.objects.select_for_update().get(pk=risk_profile.pk)
-            return self._calculate_locked(vendor, risk_profile)
+            before = _score_summary(risk_profile)
+            profile = self._calculate_locked(vendor, risk_profile)
+            after = _score_summary(profile)
+            # Automatic runs that change nothing would bury the real actions
+            if actor or before != after:
+                log_action(
+                    action='risk_recalculated',
+                    entity_type='Vendor',
+                    entity_id=str(vendor.id),
+                    organization=vendor.organization,
+                    actor=actor or SYSTEM,
+                    details={
+                        'vendor_id': str(vendor.id),
+                        'name': vendor.name,
+                        'before': before,
+                        'after': after,
+                    },
+                )
+            return profile
 
     def _calculate_locked(self, vendor, risk_profile):
         from vendors.models import Document

@@ -6,7 +6,9 @@ from django.db import IntegrityError, transaction
 from django.db.models import F
 from rest_framework.exceptions import ValidationError as DRFValidationError
 
+from audit_logs.context import current_request
 from audit_logs.models import AuditLog
+from audit_logs.services import _get_ip, actor_identity
 from vendors.models import Document, Industry, Vendor
 from vendors.services.vendor_creator import required_documents_for
 from vendors.utils.validators import (
@@ -117,6 +119,8 @@ def _import(organization, user, rows):
         )
 
         # bulk_create skips the post_save signals, so the audit trail is written here.
+        request = current_request()
+        ip = _get_ip(request) if request else None
         AuditLog.objects.bulk_create(
             [
                 AuditLog(
@@ -125,7 +129,13 @@ def _import(organization, user, rows):
                     action="vendor_created",
                     entity_type="Vendor",
                     entity_id=str(vendor.id),
-                    details={"name": vendor.name, "source": "bulk_upload"},
+                    details={
+                        "vendor_id": str(vendor.id),
+                        "name": vendor.name,
+                        "source": "bulk_upload",
+                        **actor_identity(user),
+                    },
+                    ip_address=ip,
                 )
                 for vendor in vendors
             ],

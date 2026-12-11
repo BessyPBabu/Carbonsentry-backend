@@ -21,6 +21,33 @@ _SYSTEM_ERROR_REASON = "A system error occurred, validation did not finish"
 _STUCK_REASON = "Validation was interrupted and did not finish"
 
 
+def _log_started(document, validation, rerun, triggered_by, client_ip):
+    """One entry per run, by the officer who asked for it or by the system."""
+    from accounts.models import User
+    from audit_logs.context import SYSTEM
+    from audit_logs.services import log_action
+
+    officer = None
+    if triggered_by:
+        officer = User.objects.filter(
+            id=triggered_by, organization=document.vendor.organization,
+        ).first()
+    log_action(
+        action="validation_triggered",
+        entity_type="DocumentValidation",
+        entity_id=str(validation.id),
+        organization=document.vendor.organization,
+        actor=officer or SYSTEM,
+        ip=client_ip,
+        details={
+            "document_id": str(document.id),
+            "vendor_id": str(document.vendor_id),
+            "status": "processing",
+            "rerun": rerun,
+        },
+    )
+
+
 def _recalculate_risk(document):
     try:
         from .services.risk_calculator import RiskCalculator
@@ -67,7 +94,10 @@ def _mark_failed(document_id, file_name, reason, error_message, **filters) -> bo
     soft_time_limit=_SOFT_LIMIT,
     time_limit=_HARD_LIMIT,
 )
-def validate_document_async(self, document_id: str, file_name: str | None = None):
+def validate_document_async(
+    self, document_id: str, file_name: str | None = None,
+    triggered_by: str | None = None, client_ip: str | None = None,
+):
     from .metrics import (
         active_validations,
         confidence_histogram,
@@ -133,6 +163,13 @@ def validate_document_async(self, document_id: str, file_name: str | None = None
     except Exception as exc:
         logger.error("validate_document_async: setup failed document=%s — %s", document_id, exc)
         return {"success": False, "error": str(exc), "document_id": str(document_id)}
+
+    if self.request.retries == 0:
+        try:
+            _log_started(document, validation, not created, triggered_by, client_ip)
+        except Exception:
+            # The run is already marked processing; an audit problem must not strand it
+            logger.exception("validate_document_async: start not logged document=%s", document_id)
 
     validation.run_file_name = run_file_name
     superseded = {"success": False, "error": "superseded", "document_id": str(document_id)}

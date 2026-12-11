@@ -68,6 +68,7 @@ MIDDLEWARE = [
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "audit_logs.context.AuditContextMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
     "django_prometheus.middleware.PrometheusAfterMiddleware",
@@ -85,6 +86,9 @@ CORS_ALLOWED_ORIGINS = _csv_env(
 )
 
 CSRF_TRUSTED_ORIGINS = _csv_env("CSRF_TRUSTED_ORIGINS", "http://localhost")
+
+# Proxy IPs / CIDRs whose X-Forwarded-For is believed in audit entries
+TRUSTED_PROXIES = _csv_env("TRUSTED_PROXIES", "")
 
 # CORS_ALLOW_ALL_ORIGINS = False
 

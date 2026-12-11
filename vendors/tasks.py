@@ -6,6 +6,7 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
+from audit_logs.context import SYSTEM
 from audit_logs.services import log_action
 # Celery only autodiscovers <app>.tasks; this registers the email tasks on workers
 from vendors.services import email_tasks  # noqa: F401
@@ -57,6 +58,7 @@ def expire_overdue_documents(batch_size=EXPIRY_BATCH_SIZE):
                     'expiry_date': str(row['expiry_date']),
                 },
                 organization=_organization(organizations, row['vendor__organization_id']),
+                actor=SYSTEM,
             )
 
     # Documents that entered the 30 or 90 day warning window today change the score
@@ -151,11 +153,13 @@ def send_document_expiry_reminders():
             entity_type='vendor',
             entity_id=vendor.id,
             details={
+                'vendor_id': str(vendor.id),
                 'document_ids': [str(r.document_id) for r in reminders],
                 'recipient': recipient,
                 'window_days': window_days,
             },
             organization=_organization(organizations, vendor.organization_id),
+            actor=SYSTEM,
         )
 
     logger.info(

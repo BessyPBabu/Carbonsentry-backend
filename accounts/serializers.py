@@ -24,6 +24,31 @@ from .tasks import (
 logger = logging.getLogger("accounts.serializers")
 
 
+def _confirm_role(user):
+    """confirm_role() that records the change once the caller has saved it."""
+    previous = user.role
+    user.confirm_role()
+
+    def record():
+        from audit_logs.services import log_action
+
+        if user.role == previous:
+            return
+        log_action(
+            action="user_role_confirmed",
+            entity_type="User",
+            entity_id=str(user.id),
+            organization=user.organization,
+            actor=user,
+            details={
+                "target_email": user.email,
+                "changes": {"role": {"before": previous, "after": user.role}},
+            },
+        )
+
+    return record
+
+
 class OrganizationRegisterSerializer(serializers.ModelSerializer):
     admin_email = serializers.EmailField(write_only=True)
     password    = serializers.CharField(write_only=True)
@@ -72,7 +97,7 @@ class OrganizationRegisterSerializer(serializers.ModelSerializer):
                     **validated_data,
                 )
                 if not existing:
-                    User.objects.create_user(
+                    admin = User.objects.create_user(
                         email=admin_email,
                         password=password,
                         role=User.Role.ADMIN,
@@ -86,6 +111,16 @@ class OrganizationRegisterSerializer(serializers.ModelSerializer):
         if existing:
             enqueue(send_account_exists_email_task, admin_email)
         else:
+            from audit_logs.services import log_action
+
+            log_action(
+                action="user_created",
+                entity_type="User",
+                entity_id=str(admin.id),
+                organization=organization,
+                actor=admin,
+                details={"new_user_email": admin.email, "new_user_role": admin.role},
+            )
             enqueue(send_verification_email_task, str(organization.id))
         logger.info("organization_registered | org_id=%s", organization.id)
         return organization
@@ -256,7 +291,8 @@ class EditUserSerializer(serializers.ModelSerializer):
         from audit_logs.services import log_action
 
         password       = validated_data.pop("password", None)
-        changed_fields = list(validated_data.keys())
+        tracked        = ("full_name", "role", "intended_role", "is_active")
+        before         = {field: getattr(instance, field) for field in tracked}
 
         try:
             update_fields = {"updated_at"}
@@ -272,7 +308,6 @@ class EditUserSerializer(serializers.ModelSerializer):
             if password:
                 instance.set_password(password)
                 instance.must_change_password = pending
-                changed_fields.append("password")
                 update_fields.update({"password", "must_change_password"})
 
             disabling = instance.is_active and validated_data.get("is_active") is False
@@ -289,20 +324,38 @@ class EditUserSerializer(serializers.ModelSerializer):
                 if password or disabling:
                     blacklist_user_tokens(instance)
 
+            changes = {
+                field: {"before": before[field], "after": getattr(instance, field)}
+                for field in tracked
+                if before[field] != getattr(instance, field)
+            }
+            changed_fields = [*changes, *(["password"] if password else [])]
+
             logger.info(
                 "user_updated | user_id=%s updated_by=%s fields=%s",
                 instance.id, self.context["request"].user.email, changed_fields,
             )
 
-            log_action(
-                action='user_updated',
-                entity_type='User',
-                entity_id=str(instance.id),
-                organization=instance.organization,
-                actor=self.context["request"].user,
-                request=self.context.get("request"),
-                details={'updated_fields': changed_fields},
-            )
+            # Enabling and disabling get their own entry, never repeated in user_updated
+            activation = changes.pop("is_active", None)
+            entries = []
+            if activation:
+                action = "user_enabled" if activation["after"] else "user_disabled"
+                entries.append((action, {"changes": {"is_active": activation}}))
+            other_fields = [f for f in changed_fields if f != "is_active"]
+            if other_fields:
+                entries.append(("user_updated", {"updated_fields": other_fields, "changes": changes}))
+
+            for action, details in entries:
+                log_action(
+                    action=action,
+                    entity_type='User',
+                    entity_id=str(instance.id),
+                    organization=instance.organization,
+                    actor=self.context["request"].user,
+                    request=self.context.get("request"),
+                    details={'target_email': instance.email, **details},
+                )
 
             return instance
 
@@ -353,8 +406,9 @@ class ResetPasswordSerializer(serializers.Serializer):
     def save(self):
         self.user.set_password(self.validated_data["password"])
         self.user.must_change_password = False
-        self.user.confirm_role()
+        record_role = _confirm_role(self.user)
         self.user.save(update_fields=["password", "must_change_password", "role", "updated_at"])
+        record_role()
         blacklist_user_tokens(self.user)
         logger.info("password_reset | user_id=%s", self.user.id)
 
@@ -381,6 +435,7 @@ class ForceChangePasswordSerializer(serializers.Serializer):
         user.set_password(self.validated_data["new_password"])
         user.must_change_password = False
         user.is_active = True
-        user.confirm_role()
+        record_role = _confirm_role(user)
         user.save(update_fields=["password", "must_change_password", "is_active", "role", "updated_at"])
+        record_role()
         logger.info("password_changed | user_id=%s", user.id)
