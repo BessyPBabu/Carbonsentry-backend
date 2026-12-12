@@ -312,7 +312,13 @@ endpoint(R + "/{report}/", "member",
          delete=(officer_only(204, 404), None))
 endpoint(R + "/{report}/approve/", "member",
          get=((405, 405, 405, 403, 405, 401), None),
-         patch=((200, 403, 403, 403, 404, 401), {}))
+         patch=((400, 403, 403, 403, 404, 401), {}))  # not submitted yet
+endpoint(R + "/{report}/submit/", "member",
+         get=((405, 405, 405, 403, 405, 401), None),
+         post=(officer_only(200, 404), {}))
+endpoint(R + "/{report}/return/", "member",
+         get=((405, 405, 405, 403, 405, 401), None),
+         patch=((400, 403, 403, 403, 404, 401), {"approval_notes": "Fix"}))  # not submitted yet
 endpoint(R + "/{report}/download_pdf/", "member",
          get=((200, 200, 404, 403, 404, 401), None))
 
@@ -345,7 +351,7 @@ def _fill(value, ids):
 
 
 def _is_admin_only_route(ep):
-    return ep.cls == "admin" or ep.path.endswith("/approve/")
+    return ep.cls == "admin" or ep.path.endswith(("/approve/", "/return/"))
 
 
 @pytest.mark.django_db

@@ -67,8 +67,17 @@ class GenerateReportSerializer(serializers.Serializer):
             raise serializers.ValidationError(
                 {"vendor_id": "vendor_id is required for this report type."}
             )
+        date_from, date_to = data.get('date_from'), data.get('date_to')
+        if date_from and date_to and date_from > date_to:
+            raise serializers.ValidationError(
+                {"date_to": "date_to must be on or after date_from."}
+            )
         return data
 
 
 class ApproveReportSerializer(serializers.Serializer):
     approval_notes = serializers.CharField(required=False, allow_blank=True, default="")
+
+
+class ReturnReportSerializer(serializers.Serializer):
+    approval_notes = serializers.CharField()

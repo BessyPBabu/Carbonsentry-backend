@@ -17,8 +17,10 @@ class Report(models.Model):
     ]
 
     STATUS_CHOICES = [
-        ('draft', 'Draft'),
-        ('generated', 'Generated'),
+        ('draft', 'Not generated'),
+        ('generated', 'Draft'),
+        ('submitted', 'Submitted'),
+        ('returned', 'Returned'),
         ('approved', 'Approved'),
     ]
 

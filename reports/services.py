@@ -2,10 +2,12 @@ import io
 import logging
 from decimal import Decimal
 from xml.sax.saxutils import escape as _xml_escape
-from django.db.models import Avg, Count, Q, Sum
+from django.db.models import Avg, Count, Q
 
 from ai_validation.constants import REVIEWER_REASON_PREFIX
-from reports.compliance_engine import generate_vendor_compliance_report
+from reports.compliance_engine import (
+    _get_threshold, filter_period, generate_vendor_compliance_report,
+)
 from reports.schema import resolve_recommendations
 
 logger = logging.getLogger(__name__)
@@ -25,6 +27,13 @@ def _text(value, default="—"):
     if value is None or value == "":
         return default
     return str(value)
+
+
+def _period(date_from, date_to):
+    return {
+        'date_from': str(date_from) if date_from else None,
+        'date_to':   str(date_to) if date_to else None,
+    }
 
 
 def _format_score(score):
@@ -87,6 +96,7 @@ class ReportGenerator:
     def _generate_vendor_risk(self, organization, vendor, date_from=None, date_to=None):
         from vendors.models import Document
         from ai_validation.models import VendorRiskProfile, DocumentValidation
+        from ai_validation.services.emissions import select_emission_documents
 
         if not vendor:
             raise ValueError("vendor is required for vendor_risk report")
@@ -96,30 +106,36 @@ class ReportGenerator:
         except VendorRiskProfile.DoesNotExist:
             risk_profile = None
 
-        docs_qs = Document.objects.filter(vendor=vendor)
-        if date_from:
-            docs_qs = docs_qs.filter(uploaded_at__date__gte=date_from)
-        if date_to:
-            docs_qs = docs_qs.filter(uploaded_at__date__lte=date_to)
+        docs_qs = filter_period(Document.objects.filter(vendor=vendor), date_from, date_to)
 
         total_docs   = docs_qs.count()
         valid_docs   = docs_qs.filter(status='valid').count()
         flagged_docs = docs_qs.filter(status='flagged').count()
         expired_docs = docs_qs.filter(status='expired').count()
 
-        validations_qs = DocumentValidation.objects.filter(document__vendor=vendor)
-        avg_confidence = float(
-            validations_qs.aggregate(avg=Avg('overall_confidence'))['avg'] or 0
+        validations_qs = filter_period(
+            DocumentValidation.objects.filter(document__vendor=vendor),
+            date_from, date_to, prefix='document__',
         )
+        mean_confidence = validations_qs.aggregate(avg=Avg('overall_confidence'))['avg']
+        avg_confidence = float(mean_confidence or 0)
+
+        if date_from or date_to:
+            selection = select_emission_documents(vendor, date_from=date_from, date_to=date_to)
+            total_co2 = float(selection.total_tonnes or 0)
+            exceeds   = total_co2 > 0 and total_co2 > _get_threshold(vendor.industry)['high']
+        else:
+            total_co2 = float(risk_profile.total_co2_emissions or 0) if risk_profile else 0
+            exceeds   = risk_profile.exceeds_threshold if risk_profile else False
 
         risk_factors = []
         if risk_profile:
             if flagged_docs > 0:
                 ratio = round((flagged_docs / total_docs) * 100) if total_docs else 0
                 risk_factors.append({'name': 'High flagged document ratio', 'impact': f'{ratio}% flagged'})
-            if risk_profile.exceeds_threshold:
+            if exceeds:
                 risk_factors.append({'name': 'Emissions exceed industry threshold', 'impact': 'High'})
-            if avg_confidence < 60:
+            if mean_confidence is not None and avg_confidence < 60:
                 risk_factors.append({'name': 'Low AI confidence scores', 'impact': f'avg {round(avg_confidence)}%'})
 
         return {
@@ -134,9 +150,9 @@ class ReportGenerator:
                 'factors':       risk_factors,
             },
             'emissions': {
-                'total_co2':         float(risk_profile.total_co2_emissions) if risk_profile and risk_profile.total_co2_emissions else 0,
+                'total_co2':         total_co2,
                 'unit':              'tonnes CO2e',
-                'exceeds_threshold': risk_profile.exceeds_threshold if risk_profile else False,
+                'exceeds_threshold': exceeds,
             },
             'documents': {
                 'total': total_docs, 'valid': valid_docs,
@@ -147,36 +163,45 @@ class ReportGenerator:
                 risk_profile=risk_profile,
                 flagged_docs=flagged_docs,
                 expired_docs=expired_docs,
-                avg_confidence=avg_confidence,
+                avg_confidence=None if mean_confidence is None else avg_confidence,
+                exceeds=exceeds,
             ),
+            'period': _period(date_from, date_to),
         }
 
-    def _build_vendor_recommendations(self, risk_profile, flagged_docs, expired_docs, avg_confidence):
+    def _build_vendor_recommendations(self, risk_profile, flagged_docs, expired_docs, avg_confidence, exceeds):
         actions = []
         if expired_docs > 0:
             actions.append("Request updated carbon certificates for expired documents")
-        if avg_confidence < 70:
+        if avg_confidence is not None and avg_confidence < 70:
             actions.append("Review flagged documents and request higher quality scans")
         if risk_profile and risk_profile.risk_level in ('high', 'critical'):
             actions.append("Schedule immediate compliance audit")
-        if risk_profile and risk_profile.exceeds_threshold:
+        if exceeds:
             actions.append("Request emission reduction plan from vendor")
         if not actions:
             actions.append("Continue standard monitoring procedures")
         return actions
 
     def _generate_compliance_summary(self, organization, vendor=None, date_from=None, date_to=None):
-        from vendors.models import Vendor
+        from vendors.models import Document, Vendor
         from ai_validation.models import VendorRiskProfile
 
         vendors_qs = Vendor.objects.filter(organization=organization)
+        if vendor:
+            vendors_qs = vendors_qs.filter(pk=vendor.pk)
+        if date_from or date_to:
+            uploaded = filter_period(
+                Document.objects.filter(vendor__organization=organization), date_from, date_to,
+            )
+            vendors_qs = vendors_qs.filter(pk__in=uploaded.values('vendor_id'))
         total       = vendors_qs.count()
         compliant   = vendors_qs.filter(compliance_status='compliant').count()
         non_compliant = vendors_qs.filter(compliance_status='non_compliant').count()
         pending     = vendors_qs.filter(compliance_status='pending').count()
         expired_s   = vendors_qs.filter(compliance_status='expired').count()
         high_risk   = VendorRiskProfile.objects.filter(
-            vendor__organization=organization, risk_level__in=['high', 'critical']
+            vendor__in=vendors_qs, risk_level__in=['high', 'critical']
         ).count()
 
         vendor_rows = []
@@ -199,60 +224,95 @@ class ReportGenerator:
                 'expired': expired_s, 'high_risk': high_risk,
             },
             'vendors': vendor_rows,
+            'period': _period(date_from, date_to),
         }
 
     def _generate_emissions_overview(self, organization, vendor=None, date_from=None, date_to=None):
+        if date_from or date_to:
+            rows = self._period_emission_rows(organization, vendor, date_from, date_to)
+        else:
+            rows = self._current_emission_rows(organization, vendor)
+        rows.sort(key=lambda r: r['total_co2'], reverse=True)
+
+        by_industry = {}
+        for row in rows:
+            entry = by_industry.setdefault(row['industry'] or 'Unknown', [0, 0])
+            entry[0] += row['total_co2']
+            entry[1] += 1
+
+        return {
+            'summary': {
+                'total_vendors_with_data': len(rows),
+                'total_emissions': round(sum(r['total_co2'] for r in rows), 4),
+                'unit': 'tonnes CO2e',
+            },
+            'vendor_emissions': rows[:20],
+            'by_industry': [
+                {'industry': name, 'total_co2': round(total, 4), 'vendor_count': count}
+                for name, (total, count) in sorted(by_industry.items(), key=lambda i: i[1][0], reverse=True)
+            ],
+            'period': _period(date_from, date_to),
+        }
+
+    def _emission_row(self, vendor, total_co2, risk_level, exceeds):
+        return {
+            'vendor_id':   str(vendor.id),
+            'vendor_name': vendor.name,
+            'industry':    vendor.industry.name if vendor.industry else None,
+            'total_co2':   float(total_co2),
+            'risk_level':  risk_level,
+            'exceeds_threshold': exceeds,
+        }
+
+    def _current_emission_rows(self, organization, vendor):
         from ai_validation.models import VendorRiskProfile
-        from django.db.models import Sum
 
         profiles_qs = VendorRiskProfile.objects.filter(
             vendor__organization=organization, total_co2_emissions__isnull=False
         ).select_related('vendor', 'vendor__industry')
+        if vendor:
+            profiles_qs = profiles_qs.filter(vendor=vendor)
 
-        agg            = profiles_qs.aggregate(total=Sum('total_co2_emissions'))
-        total_emissions = float(agg['total'] or 0)
-
-        vendor_emissions = [
-            {
-                'vendor_id':   str(p.vendor.id),
-                'vendor_name': p.vendor.name,
-                'industry':    p.vendor.industry.name if p.vendor.industry else None,
-                'total_co2':   float(p.total_co2_emissions),
-                'risk_level':  p.risk_level,
-                'exceeds_threshold': p.exceeds_threshold,
-            }
-            for p in profiles_qs.order_by('-total_co2_emissions')[:20]
+        return [
+            self._emission_row(p.vendor, p.total_co2_emissions, p.risk_level, p.exceeds_threshold)
+            for p in profiles_qs
         ]
 
-        industry_breakdown = (
-            profiles_qs
-            .values('vendor__industry__name')
-            .annotate(total=Sum('total_co2_emissions'), count=Count('id'))
-            .order_by('-total')
-        )
+    def _period_emission_rows(self, organization, vendor, date_from, date_to):
+        from ai_validation.services.emissions import select_organization_emissions
+        from vendors.models import Vendor
 
-        return {
-            'summary': {
-                'total_vendors_with_data': profiles_qs.count(),
-                'total_emissions': total_emissions,
-                'unit': 'tonnes CO2e',
-            },
-            'vendor_emissions': vendor_emissions,
-            'by_industry': [
-                {'industry': r['vendor__industry__name'] or 'Unknown', 'total_co2': float(r['total']), 'vendor_count': r['count']}
-                for r in industry_breakdown
-            ],
-        }
+        selections = select_organization_emissions(organization, date_from=date_from, date_to=date_to)
+        vendors_qs = Vendor.objects.filter(
+            organization=organization,
+            pk__in=[k for k, s in selections.items() if s.total_tonnes is not None],
+        ).select_related('industry', 'risk_profile')
+        if vendor:
+            vendors_qs = vendors_qs.filter(pk=vendor.pk)
+
+        thresholds = {}
+        rows = []
+        for v in vendors_qs:
+            if v.industry_id not in thresholds:
+                thresholds[v.industry_id] = _get_threshold(v.industry)['high']
+            total   = selections[v.id].total_tonnes
+            profile = getattr(v, 'risk_profile', None)
+            rows.append(self._emission_row(
+                v, total, profile.risk_level if profile else 'unknown',
+                float(total) > thresholds[v.industry_id],
+            ))
+        return rows
 
     def _generate_document_audit(self, organization, vendor=None, date_from=None, date_to=None):
         from ai_validation.models import DocumentValidation
         from vendors.models import Vendor
 
         validations_qs = DocumentValidation.objects.filter(document__vendor__organization=organization)
-        if date_from:
-            validations_qs = validations_qs.filter(created_at__date__gte=date_from)
-        if date_to:
-            validations_qs = validations_qs.filter(created_at__date__lte=date_to)
+        validations_qs = filter_period(validations_qs, date_from, date_to, prefix='document__')
+        vendors_qs = Vendor.objects.filter(organization=organization)
+        if vendor:
+            validations_qs = validations_qs.filter(document__vendor=vendor)
+            vendors_qs = vendors_qs.filter(pk=vendor.pk)
 
         total      = validations_qs.count()
         completed  = validations_qs.filter(status='completed').count()
@@ -272,7 +332,7 @@ class ReportGenerator:
             return round(float(val), 1) if val is not None else 0
 
         vendor_summaries = []
-        for v in Vendor.objects.filter(organization=organization)[:30]:
+        for v in vendors_qs[:30]:
             v_qs = validations_qs.filter(document__vendor=v)
             if not v_qs.exists():
                 continue
@@ -298,6 +358,7 @@ class ReportGenerator:
                 'avg_authenticity_score':  _f(quality['avg_authenticity']),
             },
             'vendor_summaries': vendor_summaries,
+            'period': _period(date_from, date_to),
         }
 
 
@@ -333,6 +394,15 @@ class PDFExporter:
         logger.info("PDFExporter: done report=%s size=%d bytes", report.id, len(pdf_bytes))
         return pdf_bytes
 
+    def _cover_period(self, report, style):
+        from reportlab.platypus import Paragraph
+
+        if not (report.date_from or report.date_to):
+            return []
+        start = report.date_from.strftime("%d %b %Y") if report.date_from else "start"
+        end = (report.date_to or report.generated_at).strftime("%d %b %Y")
+        return [Paragraph(_xml_escape(f"Period: {start} to {end}"), style)]
+
     def _build_cover(self, report):
         from reportlab.platypus import Paragraph, Spacer, HRFlowable
         from reportlab.lib.styles import ParagraphStyle
@@ -356,6 +426,7 @@ class PDFExporter:
             Spacer(1, 4*mm),
             Paragraph(_xml_escape(self._report_type_label(report.report_type)), sub_style),
             Paragraph(_xml_escape(f"Generated by {generated_by} on {generated_str}"), sub_style),
+            *self._cover_period(report, sub_style),
             Spacer(1, 6*mm),
             HRFlowable(width='100%', thickness=1, color=self._rl_color(self.BRAND_GREEN)),
             Spacer(1, 10*mm),
