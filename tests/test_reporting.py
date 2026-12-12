@@ -320,6 +320,13 @@ class TestGenerateReport:
         assert report.data["vendor_retention"]["recommendation"] == "retain"
 
 
+@pytest.fixture
+def submitted_report(generated_report):
+    generated_report.status = "submitted"
+    generated_report.save(update_fields=["status"])
+    return generated_report
+
+
 @pytest.mark.django_db
 class TestApproveReport:
 
@@ -329,26 +336,26 @@ class TestApproveReport:
         generated_report.refresh_from_db()
         assert generated_report.status == "generated"
 
-    def test_admin_can_approve_generated_report(self, admin_client, generated_report):
-        res = admin_client.patch(approve_url(generated_report.id), {}, format="json")
+    def test_admin_can_approve_submitted_report(self, admin_client, submitted_report):
+        res = admin_client.patch(approve_url(submitted_report.id), {}, format="json")
         assert res.status_code == 200
 
-    def test_approval_sets_approved_by(self, admin_client, generated_report, admin_user):
-        admin_client.patch(approve_url(generated_report.id), {}, format="json")
-        generated_report.refresh_from_db()
-        assert generated_report.approved_by == admin_user
+    def test_approval_sets_approved_by(self, admin_client, submitted_report, admin_user):
+        admin_client.patch(approve_url(submitted_report.id), {}, format="json")
+        submitted_report.refresh_from_db()
+        assert submitted_report.approved_by == admin_user
 
-    def test_approval_sets_approved_at_timestamp(self, admin_client, generated_report):
-        admin_client.patch(approve_url(generated_report.id), {}, format="json")
-        generated_report.refresh_from_db()
-        assert generated_report.approved_at is not None
+    def test_approval_sets_approved_at_timestamp(self, admin_client, submitted_report):
+        admin_client.patch(approve_url(submitted_report.id), {}, format="json")
+        submitted_report.refresh_from_db()
+        assert submitted_report.approved_at is not None
 
-    def test_approval_notes_saved(self, admin_client, generated_report):
-        admin_client.patch(approve_url(generated_report.id), {
+    def test_approval_notes_saved(self, admin_client, submitted_report):
+        admin_client.patch(approve_url(submitted_report.id), {
             "approval_notes": "Reviewed and approved"
         }, format="json")
-        generated_report.refresh_from_db()
-        assert generated_report.approval_notes == "Reviewed and approved"
+        submitted_report.refresh_from_db()
+        assert submitted_report.approval_notes == "Reviewed and approved"
 
     def test_viewer_cannot_approve(self, viewer_client, generated_report):
         res = viewer_client.patch(approve_url(generated_report.id), {}, format="json")

@@ -34,6 +34,8 @@ class AuditLog(models.Model):
         ('report_downloaded',           'Report Downloaded'),
         ('report_generated',            'Report Generated'),
         ('report_approved',             'Report Approved'),
+        ('report_submitted',            'Report Submitted'),
+        ('report_returned',             'Report Returned'),
         ('email_sent',                  'Email Sent'),
         ('bulk_upload_completed',       'Bulk Upload Completed'),
         ('chat_invite_sent',            'Chat Invite Sent'),

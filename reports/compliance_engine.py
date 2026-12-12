@@ -1,6 +1,6 @@
 import logging
 from datetime import date
-from django.db.models import Avg, F
+from django.db.models import Avg, F, Q
 
 from reports.schema import VendorComplianceReport
 
@@ -87,37 +87,51 @@ def _industry_key(industry_name: str) -> str:
     return (industry_name or '').lower().strip()
 
 
-def _get_threshold(industry_name: str, organization=None) -> dict:
+def _get_threshold(industry, organization=None) -> dict:
+    """
+    industry: vendor.industry, or a name to look up. Values come from the risk
+    calculator, so reports and risk levels cannot disagree.
+    """
     from ai_validation.constants import DEFAULT_THRESHOLDS
-    from ai_validation.models import IndustryEmissionThreshold
+    from ai_validation.services.risk_calculator import RiskCalculator
     from vendors.models import Industry
 
-    try:
-        industry_obj = (
+    if isinstance(industry, str):
+        industry = (
             Industry.objects.visible_to(organization)
-            .filter(name__iexact=(industry_name or '').strip())
+            .filter(name__iexact=industry.strip())
             .order_by(F('organization').asc(nulls_last=True))
             .first()
         )
-        if industry_obj:
-            t = IndustryEmissionThreshold.objects.filter(industry=industry_obj).first()
-            if t:
-                return {
-                    'low': float(t.low_threshold),
-                    'medium': float(t.medium_threshold),
-                    'high': float(t.high_threshold),
-                    'critical': float(t.critical_threshold),
-                }
-    except Exception:
-        logger.warning(
-            "compliance_engine._get_threshold: DB lookup failed for '%s'",
-            industry_name, exc_info=True,
-        )
+    if industry is None:
+        return DEFAULT_THRESHOLDS['default']
 
-    for key, val in DEFAULT_THRESHOLDS.items():
-        if key.lower() in _industry_key(industry_name):
-            return val
-    return DEFAULT_THRESHOLDS['default']
+    t = RiskCalculator()._get_threshold(industry)
+    return {
+        'low': float(t.low_threshold),
+        'medium': float(t.medium_threshold),
+        'high': float(t.high_threshold),
+        'critical': float(t.critical_threshold),
+    }
+
+
+def filter_period(qs, date_from=None, date_to=None, prefix=''):
+    """
+    Restrict qs to documents of the period; prefix leads to the document.
+    Dated as emissions are: by issue date, else by upload date.
+    """
+    if not (date_from or date_to):
+        return qs
+    issue = f'{prefix}validation__metadata__issue_date'
+    by_issue = {}
+    by_upload = {f'{issue}__isnull': True}
+    if date_from:
+        by_issue[f'{issue}__gte'] = date_from
+        by_upload[f'{prefix}uploaded_at__date__gte'] = date_from
+    if date_to:
+        by_issue[f'{issue}__lte'] = date_to
+        by_upload[f'{prefix}uploaded_at__date__lte'] = date_to
+    return qs.filter(Q(**by_issue) | Q(**by_upload))
 
 
 def _first_number(*values) -> float:
@@ -131,15 +145,15 @@ def _reasonable_assurance(confidence: float) -> bool:
     return confidence >= 75.0
 
 
-def _emission_band(co2: float, industry: str, organization=None) -> str:
+def _emission_band(co2: float, industry, organization=None) -> str:
     t = _get_threshold(industry, organization)
     if co2 <= 0:
         return 'unknown'
-    if co2 < t['low']:
+    if co2 <= t['low']:
         return 'low'
-    if co2 < t['medium']:
+    if co2 <= t['medium']:
         return 'medium'
-    if co2 < t['high']:
+    if co2 <= t['high']:
         return 'high'
     return 'critical'
 
@@ -164,7 +178,9 @@ def generate_vendor_compliance_report(
     regulations = _build_regulations(industry_key, is_indian)
 
     # ── 2. Document verification ──────────────────────────────────────────────
-    docs       = Document.objects.filter(vendor=vendor).select_related('document_type')
+    docs = filter_period(
+        Document.objects.filter(vendor=vendor), date_from, date_to,
+    ).select_related('document_type')
     doc_counts = {
         'total':   docs.count(),
         'valid':   docs.filter(status='valid').count(),
@@ -174,8 +190,9 @@ def generate_vendor_compliance_report(
         'expired': docs.filter(status='expired').count(),
     }
 
-    validations = DocumentValidation.objects.filter(
-        document__vendor=vendor
+    validations = filter_period(
+        DocumentValidation.objects.filter(document__vendor=vendor),
+        date_from, date_to, prefix='document__',
     ).select_related('document', 'document__document_type', 'metadata')
 
     avg_conf_raw = validations.aggregate(avg=Avg('overall_confidence'))['avg']
@@ -216,7 +233,7 @@ def generate_vendor_compliance_report(
         risk_level = 'unknown'
         exceeds    = False
 
-    as_of     = date.today()
+    as_of     = min(date_to, date.today()) if date_to else date.today()
     selection = select_emission_documents(
         vendor, as_of=as_of, date_from=date_from, date_to=date_to,
     )
@@ -224,12 +241,12 @@ def generate_vendor_compliance_report(
 
     if date_from is not None or date_to is not None:
         reported_co2 = extracted_total
-        exceeds      = _first_number(extracted_total) > _get_threshold(industry_name, organization)['high']
+        exceeds      = _first_number(extracted_total) > _get_threshold(vendor.industry)['high']
 
     total_co2       = _first_number(reported_co2)
     reported_total  = _first_number(reported_co2, extracted_total)
     emission_band   = _emission_band(
-        _first_number(extracted_total, reported_co2), industry_name, organization,
+        _first_number(extracted_total, reported_co2), vendor.industry,
     )
 
     # ── 4. Regulatory risk exposure ───────────────────────────────────────────
@@ -245,7 +262,7 @@ def generate_vendor_compliance_report(
     reduction_roadmap = None
     carbon_credit_guidance = None
     if emission_band in ('high', 'critical') or exceeds:
-        reduction_roadmap      = _build_reduction_roadmap(reported_total, industry_name, organization)
+        reduction_roadmap      = _build_reduction_roadmap(reported_total, vendor.industry)
         carbon_credit_guidance = _build_carbon_credit_guidance(reported_total)
 
     # ── 7. Vendor retention recommendation ───────────────────────────────────
@@ -304,7 +321,7 @@ def generate_vendor_compliance_report(
             'risk_score':          round(risk_score, 1) if risk_score is not None else None,
             'risk_level':          risk_level,
             'exceeds_threshold':   exceeds,
-            'industry_thresholds': _get_threshold(industry_name, organization),
+            'industry_thresholds': _get_threshold(vendor.industry),
         },
         'regulatory_risk_exposure':  exposure,
         'compliance_gap_analysis':   gaps,
@@ -472,7 +489,7 @@ def _build_gaps(doc_counts, avg_confidence, ra_met, total_co2, exceeds) -> list:
     return gaps
 
 
-def _build_reduction_roadmap(total_co2: float, industry: str, organization=None) -> dict:
+def _build_reduction_roadmap(total_co2: float, industry, organization=None) -> dict:
     t              = _get_threshold(industry, organization)
     target_co2     = t['low'] * 0.75  # aim for 75% of the low threshold
     reduction_needed = max(0, total_co2 - target_co2)
