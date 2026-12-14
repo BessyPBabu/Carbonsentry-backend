@@ -110,6 +110,11 @@ class LangChainClient:
                     step, (err or "")[:200],
                 )
 
+        try:
+            from ai_validation.metrics import gemini_fallback_counter
+            gemini_fallback_counter.labels(step=step).inc()
+        except Exception:
+            pass
         ok, result, err = self._try_model(
             self._fallback, _FALLBACK_MODEL, message, schema, step, timeout_seconds
         )
@@ -131,6 +136,12 @@ class LangChainClient:
         last_err = None
 
         for attempt in range(max_retries + 1):
+            if attempt > 0:
+                try:
+                    from ai_validation.metrics import gemini_retry_counter
+                    gemini_retry_counter.labels(step=step).inc()
+                except Exception:
+                    pass
             t0 = time.monotonic()
             try:
                 result = _timed_invoke(structured, message, timeout_seconds)

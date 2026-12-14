@@ -101,7 +101,9 @@ def validate_document_async(
     from .metrics import (
         active_validations,
         confidence_histogram,
+        document_type_label,
         validation_counter,
+        validations_started_counter,
         validation_duration,
     )
 
@@ -175,7 +177,12 @@ def validate_document_async(
     superseded = {"success": False, "error": "superseded", "document_id": str(document_id)}
 
     # ── Run validation pipeline ──────────────────────────────────────────────
+    doc_type = document_type_label(document)
     active_validations.inc()
+    try:
+        validations_started_counter.labels(document_type=doc_type).inc()
+    except Exception:
+        pass
     t0 = time.monotonic()
 
     try:
@@ -208,7 +215,7 @@ def validate_document_async(
         except Exception:
             pass
         try:
-            validation_counter.labels(status="failed").inc()
+            validation_counter.labels(status="failed", document_type=doc_type).inc()
             validation_duration.observe(elapsed)
         except Exception:
             pass
@@ -249,7 +256,7 @@ def validate_document_async(
         except Exception:
             pass
         try:
-            validation_counter.labels(status="failed").inc()
+            validation_counter.labels(status="failed", document_type=doc_type).inc()
             validation_duration.observe(elapsed)
         except Exception:
             pass
@@ -273,19 +280,19 @@ def validate_document_async(
         validation_duration.observe(elapsed)
 
         if validation.status == "failed":
-            validation_counter.labels(status="failed").inc()
+            validation_counter.labels(status="failed", document_type=doc_type).inc()
             logger.error(
                 "validate_document_async: failed document=%s step=%s elapsed=%.2fs",
                 document_id, validation.current_step, elapsed,
             )
         elif validation.requires_manual_review:
-            validation_counter.labels(status="manual_review").inc()
+            validation_counter.labels(status="manual_review", document_type=doc_type).inc()
             logger.info(
                 "validate_document_async: flagged document=%s confidence=%.1f elapsed=%.2fs",
                 document_id, float(validation.overall_confidence or 0), elapsed,
             )
         else:
-            validation_counter.labels(status="valid").inc()
+            validation_counter.labels(status="valid", document_type=doc_type).inc()
             logger.info(
                 "validate_document_async: completed document=%s confidence=%.1f elapsed=%.2fs",
                 document_id, float(validation.overall_confidence or 0), elapsed,
