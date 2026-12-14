@@ -1,6 +1,7 @@
 import base64
 import io
 import logging
+import re
 
 import PIL.Image
 
@@ -23,7 +24,7 @@ class RelevanceClassifier:
         self, image_base64: str, validation, file_path: str = ""
     ) -> tuple[bool, dict | None, str | None]:
         if file_path:
-            cached = get_cached(file_path, "relevance")
+            cached = get_cached(file_path, "relevance_v2")
             if cached:
                 return True, cached, None
 
@@ -33,7 +34,7 @@ class RelevanceClassifier:
             logger.warning(
                 "relevance_classifier: image decode failed validation=%s — %s", validation.id, exc
             )
-            return True, self._default(), None
+            return False, None, f"image_decode_failed:{exc}"
 
         ok, output, err = self.client.call_structured(
             prompt=RELEVANCE_PROMPT,
@@ -49,7 +50,7 @@ class RelevanceClassifier:
             logger.warning(
                 "relevance_classifier: gemini failed validation=%s — %s", validation.id, err
             )
-            return True, self._default(), None
+            return False, None, err or "empty_response"
 
         result = {
             "is_relevant": output.is_relevant,
@@ -59,7 +60,7 @@ class RelevanceClassifier:
         }
 
         if file_path:
-            set_cached(file_path, "relevance", result)
+            set_cached(file_path, "relevance_v2", result)
 
         return True, result, None
 
@@ -78,26 +79,13 @@ class RelevanceClassifier:
             logger.error("relevance_classifier: audit log failed validation=%s — %s", validation.id, exc)
 
     def _normalise_type(self, detected: str) -> str:
-        if not detected:
-            return "Emission Report"
-        d = detected.lower()
-        for valid in VALID_DOCUMENT_TYPES:
-            if any(word in d for word in valid.lower().split()):
-                return valid
-        if any(k in d for k in ("carbon", "credit", "offset")):
-            return "Carbon Credit Certificate"
-        if any(k in d for k in ("emission", "ghg", "greenhouse")):
-            return "Emission Report"
-        if any(k in d for k in ("sustainability", "esg")):
-            return "Sustainability Certificate"
-        if "iso" in d:
-            return "ISO 14064 Certificate"
-        return "Emission Report"
+        """The valid type the model named, or "" when it cannot be told apart."""
+        def key(text):
+            return " ".join(re.sub(r"[^a-z0-9]+", " ", text.lower()).split())
 
-    def _default(self) -> dict:
-        return {
-            "is_relevant": True,
-            "document_type": "Emission Report",
-            "confidence": 70.0,
-            "indicators": ["api_unavailable_defaulted"],
-        }
+        d = key(detected or "")
+        for valid in VALID_DOCUMENT_TYPES:
+            if d == key(valid):
+                return valid
+        matches = [v for v in VALID_DOCUMENT_TYPES if f" {key(v)} " in f" {d} "]
+        return matches[0] if len(matches) == 1 else ""

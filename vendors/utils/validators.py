@@ -2,7 +2,13 @@ import re
 from rest_framework import serializers
 
 
+def _require_string(value, label):
+    if value is not None and not isinstance(value, str):
+        raise serializers.ValidationError(f"{label} must be a string")
+
+
 def validate_vendor_name(value):
+    _require_string(value, "Vendor name")
     value = " ".join((value or "").strip().split())
 
     if len(value) < 2:
@@ -28,10 +34,14 @@ def validate_vendor_name(value):
 
 
 def validate_vendor_email(value):
+    _require_string(value, "Contact email")
     value = (value or "").strip().lower()
 
     if not value:
         raise serializers.ValidationError("Contact email is required")
+
+    if len(value) > 254:
+        raise serializers.ValidationError("Email cannot exceed 254 characters")
 
     if not re.match(r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$', value):
         raise serializers.ValidationError("Invalid email format")
@@ -47,6 +57,7 @@ def validate_vendor_email(value):
 
 
 def validate_vendor_country(value):
+    _require_string(value, "Country")
     value = " ".join((value or "").strip().split())
 
     if len(value) < 2:

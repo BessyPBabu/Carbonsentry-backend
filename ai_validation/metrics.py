@@ -16,8 +16,37 @@ validation_counter = _safe_metric(
     Counter,
     "carbonsentry_validations_total",
     "Total document validations by outcome",
-    ["status"],
+    ["status", "document_type"],
 )
+
+validations_started_counter = _safe_metric(
+    Counter,
+    "carbonsentry_validations_started_total",
+    "Document validations started",
+    ["document_type"],
+)
+
+gemini_retry_counter = _safe_metric(
+    Counter,
+    "carbonsentry_gemini_retries_total",
+    "Gemini API call retries per step",
+    ["step"],
+)
+
+gemini_fallback_counter = _safe_metric(
+    Counter,
+    "carbonsentry_gemini_fallback_total",
+    "Gemini calls served by the fallback model per step",
+    ["step"],
+)
+
+def document_type_label(document):
+    """Bounded label value: the document type name, never an id, vendor or email."""
+    try:
+        return (document.document_type.name or "unknown").strip()[:50] or "unknown"
+    except Exception:
+        return "unknown"
+
 
 validation_duration = _safe_metric(
     Histogram,

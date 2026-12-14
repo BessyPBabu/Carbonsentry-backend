@@ -1,11 +1,11 @@
 import logging
 
 from rest_framework.views import APIView
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import IsAuthenticated, SAFE_METHODS
 from rest_framework.response import Response
 from rest_framework import status
 
-from accounts.permissions import IsAdminOrOfficer
+from accounts.permissions import IsPlatformStaff, IsViewerReadOnly
 from vendors.models import Industry, DocumentType, IndustryRequiredDocument
 from vendors.serializers.industry_serializers import IndustrySerializer
 from vendors.serializers.document_type_serializers import DocumentTypeSerializer
@@ -19,12 +19,12 @@ logger = logging.getLogger("vendors.config_views")
 class IndustryListCreateView(APIView):
 
     def get_permissions(self):
-        if self.request.method == "POST":
-            return [IsAuthenticated(), IsAdminOrOfficer()]
-        return [IsAuthenticated()]
+        if self.request.method not in SAFE_METHODS:
+            return [IsAuthenticated(), IsViewerReadOnly(), IsPlatformStaff()]
+        return [IsAuthenticated(), IsViewerReadOnly()]
 
     def get(self, request):
-        industries = Industry.objects.all().order_by("name")
+        industries = Industry.objects.visible_to(request.user.organization).order_by("name")
         return Response(IndustrySerializer(industries, many=True).data)
 
     def post(self, request):
@@ -38,12 +38,12 @@ class IndustryListCreateView(APIView):
 class DocumentTypeListCreateView(APIView):
 
     def get_permissions(self):
-        if self.request.method == "POST":
-            return [IsAuthenticated(), IsAdminOrOfficer()]
-        return [IsAuthenticated()]
+        if self.request.method not in SAFE_METHODS:
+            return [IsAuthenticated(), IsViewerReadOnly(), IsPlatformStaff()]
+        return [IsAuthenticated(), IsViewerReadOnly()]
 
     def get(self, request):
-        docs = DocumentType.objects.all().order_by("name")
+        docs = DocumentType.objects.visible_to(request.user.organization).order_by("name")
         return Response(DocumentTypeSerializer(docs, many=True).data)
 
     def post(self, request):
@@ -57,13 +57,18 @@ class DocumentTypeListCreateView(APIView):
 class IndustryRequiredDocumentListCreateView(APIView):
 
     def get_permissions(self):
-        if self.request.method == "POST":
-            return [IsAuthenticated(), IsAdminOrOfficer()]
-        return [IsAuthenticated()]
+        if self.request.method not in SAFE_METHODS:
+            return [IsAuthenticated(), IsViewerReadOnly(), IsPlatformStaff()]
+        return [IsAuthenticated(), IsViewerReadOnly()]
 
     def get(self, request):
+        org = request.user.organization
         mappings = (
             IndustryRequiredDocument.objects
+            .filter(
+                industry__in=Industry.objects.visible_to(org),
+                document_type__in=DocumentType.objects.visible_to(org),
+            )
             .select_related("industry", "document_type")
             .order_by("industry__name")
         )

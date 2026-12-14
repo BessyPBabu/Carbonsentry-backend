@@ -1,20 +1,49 @@
+import os
 import uuid
 from django.db import models
 from django.utils import timezone
 
 
+class OrgScopedConfigQuerySet(models.QuerySet):
+    def visible_to(self, organization):
+        """Global rows (organization is null) plus the organization's own."""
+        return self.filter(
+            models.Q(organization__isnull=True) | models.Q(organization=organization)
+        )
+
+
 class Industry(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    organization = models.ForeignKey(
+        "accounts.Organization",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="industries",
+    )
     name = models.CharField(
         max_length=255,
-        unique=True,
         db_index=True,
     )
     description = models.TextField(blank=True)
 
+    objects = OrgScopedConfigQuerySet.as_manager()
+
     class Meta:
         db_table = "industries"
         ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["name"],
+                condition=models.Q(organization__isnull=True),
+                name="uniq_global_industry_name",
+            ),
+            models.UniqueConstraint(
+                fields=["organization", "name"],
+                condition=models.Q(organization__isnull=False),
+                name="uniq_org_industry_name",
+            ),
+        ]
 
     def save(self, *args, **kwargs):
         if self.name:
@@ -27,11 +56,20 @@ class Industry(models.Model):
 
 class DocumentType(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    organization = models.ForeignKey(
+        "accounts.Organization",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="document_types",
+    )
     name = models.CharField(
         max_length=255,
         db_index=True,
     )
     description = models.TextField(blank=True)
+
+    objects = OrgScopedConfigQuerySet.as_manager()
 
     class Meta:
         db_table = "document_types"
@@ -157,6 +195,12 @@ class VendorBulkUpload(models.Model):
         ordering = ["-uploaded_at"]
 
 
+def document_upload_path(instance, filename):
+    """Random stored name; the vendor's own file name is kept as metadata."""
+    ext = os.path.splitext(filename)[1].lower()
+    return f"vendor_documents/{timezone.now():%Y/%m}/{uuid.uuid4().hex}{ext}"
+
+
 class Document(models.Model):
     STATUS_CHOICES = [
         ("pending", "Pending"),
@@ -177,10 +221,12 @@ class Document(models.Model):
         on_delete=models.PROTECT,
     )
     file = models.FileField(
-        upload_to="vendor_documents/%Y/%m/",
+        upload_to=document_upload_path,
         null=True,
         blank=True,
     )
+    file_name = models.CharField(max_length=255, blank=True)
+    file_size = models.PositiveBigIntegerField(null=True, blank=True)
     status = models.CharField(
         max_length=20,
         choices=STATUS_CHOICES,
@@ -200,6 +246,27 @@ class Document(models.Model):
         ]
 
 
+class DocumentVersion(models.Model):
+    """One row per successful upload; earlier files are never deleted."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    document = models.ForeignKey(
+        Document,
+        on_delete=models.CASCADE,
+        related_name="versions",
+    )
+    file = models.FileField(upload_to=document_upload_path)
+    file_name = models.CharField(max_length=255, blank=True)
+    file_size = models.PositiveBigIntegerField(null=True, blank=True)
+    uploaded_at = models.DateTimeField(null=True, blank=True)
+    expiry_date = models.DateField(null=True, blank=True)
+    version_number = models.PositiveIntegerField()
+
+    class Meta:
+        db_table = "document_versions"
+        ordering = ["version_number"]
+        unique_together = ("document", "version_number")
+
+
 class EmailCampaign(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
 
@@ -216,6 +283,8 @@ class EmailCampaign(models.Model):
 
     subject = models.CharField(max_length=255)
     body_template = models.TextField()
+    # Queued email job; lets a redelivered task see whom it has already emailed
+    job_id = models.UUIDField(null=True, blank=True, db_index=True)
 
     created_at = models.DateTimeField(auto_now_add=True)
 

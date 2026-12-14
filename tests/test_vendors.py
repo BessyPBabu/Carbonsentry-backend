@@ -488,7 +488,7 @@ class TestVendorDocumentListView:
 @pytest.mark.django_db
 class TestVendorSendEmailsView:
 
-    @patch("vendors.services.email_campaign_service.EmailCampaignService.run")
+    @patch("vendors.services.email_tasks.send_bulk_vendor_emails_task.delay")
     def test_officer_can_send_emails(self, mock_run, officer_client, vendor, document):
         res = officer_client.post(VENDOR_EMAIL_URL, {"vendor_ids": [str(vendor.id)]}, format="json")
         assert res.status_code == 200
@@ -603,12 +603,16 @@ class TestConfigEndpoints:
         assert res.status_code == 200
         assert any(i["name"] == "Technology" for i in res.data)
 
-    def test_officer_can_create_industry(self, officer_client):
+    def test_staff_officer_can_create_industry(self, officer_client, officer_user):
+        officer_user.is_staff = True
+        officer_user.save(update_fields=["is_staff"])
         res = officer_client.post(INDUSTRY_URL, {"name": "Finance", "description": ""})
         assert res.status_code == 201
         assert Industry.objects.filter(name="Finance").exists()
 
-    def test_admin_can_create_industry(self, admin_client):
+    def test_staff_admin_can_create_industry(self, admin_client, admin_user):
+        admin_user.is_staff = True
+        admin_user.save(update_fields=["is_staff"])
         res = admin_client.post(INDUSTRY_URL, {"name": "Insurance", "description": ""})
         assert res.status_code == 201
 
@@ -621,7 +625,9 @@ class TestConfigEndpoints:
         res = viewer_client.get(INDUSTRY_URL)
         assert res.status_code == 200
 
-    def test_create_industry_empty_name_400(self, officer_client):
+    def test_create_industry_empty_name_400(self, officer_client, officer_user):
+        officer_user.is_staff = True
+        officer_user.save(update_fields=["is_staff"])
         assert officer_client.post(INDUSTRY_URL, {"name": "   "}).status_code == 400
 
     def test_list_document_types(self, officer_client, doc_type):
@@ -629,7 +635,9 @@ class TestConfigEndpoints:
         assert res.status_code == 200
         assert any(d["name"] == "Emission Report" for d in res.data)
 
-    def test_officer_can_create_document_type(self, officer_client):
+    def test_staff_officer_can_create_document_type(self, officer_client, officer_user):
+        officer_user.is_staff = True
+        officer_user.save(update_fields=["is_staff"])
         assert officer_client.post(DOC_TYPE_URL, {"name": "New Doc", "description": ""}).status_code == 201
 
     def test_viewer_cannot_create_document_type(self, viewer_client):
@@ -642,7 +650,9 @@ class TestConfigEndpoints:
         })
         assert res.status_code == 403
 
-    def test_officer_can_create_industry_document_mapping(self, officer_client, industry, doc_type):
+    def test_staff_officer_can_create_industry_document_mapping(self, officer_client, officer_user, industry, doc_type):
+        officer_user.is_staff = True
+        officer_user.save(update_fields=["is_staff"])
         res = officer_client.post("/api/vendors/config/industry-documents/", {
             "industry": str(industry.id), "document_type": str(doc_type.id), "mandatory": True,
         })
@@ -728,28 +738,19 @@ class TestDocumentDetailView:
 @pytest.mark.django_db
 class TestDocumentResendLinkView:
 
-    @patch("vendors.views.document_views.EmailService.send")
-    @patch("vendors.views.document_views.UploadTokenService.generate_for_vendor")
-    def test_resend_for_expired_document(self, mock_token, mock_email, officer_client, expired_document):
-        mock_token.return_value = "new-token"
+    def test_resend_for_expired_document(self, officer_client, expired_document):
         res = officer_client.post(doc_resend_url(expired_document.id))
         assert res.status_code == 200
         expired_document.refresh_from_db()
-        assert expired_document.status == "pending"
+        assert expired_document.status == "expired"
 
-    @patch("vendors.views.document_views.EmailService.send")
-    @patch("vendors.views.document_views.UploadTokenService.generate_for_vendor")
-    def test_resend_for_invalid_document(self, mock_token, mock_email, officer_client, invalid_document):
-        mock_token.return_value = "new-token"
+    def test_resend_for_invalid_document(self, officer_client, invalid_document):
         res = officer_client.post(doc_resend_url(invalid_document.id))
         assert res.status_code == 200
         invalid_document.refresh_from_db()
-        assert invalid_document.status == "pending"
+        assert invalid_document.status == "invalid"
 
-    @patch("vendors.views.document_views.EmailService.send")
-    @patch("vendors.views.document_views.UploadTokenService.generate_for_vendor")
-    def test_resend_for_pending_document_succeeds(self, mock_token, mock_email, officer_client, document):
-        mock_token.return_value = "new-token"
+    def test_resend_for_pending_document_succeeds(self, officer_client, document):
         res = officer_client.post(doc_resend_url(document.id))
         assert res.status_code == 200
         document.refresh_from_db()
@@ -775,10 +776,7 @@ class TestDocumentResendLinkView:
     def test_nonexistent_document_404(self, officer_client):
         assert officer_client.post(doc_resend_url(uuid.uuid4())).status_code == 404
 
-    @patch("vendors.views.document_views.EmailService.send")
-    @patch("vendors.views.document_views.UploadTokenService.generate_for_vendor")
-    def test_audit_log_does_not_crash(self, mock_token, mock_email, officer_client, expired_document):
-        mock_token.return_value = "tok"
+    def test_audit_log_does_not_crash(self, officer_client, expired_document):
         res = officer_client.post(doc_resend_url(expired_document.id))
         assert res.status_code == 200
 
@@ -824,7 +822,7 @@ class TestVendorPublicUploadView:
         assert document.status == "uploaded"
 
     def test_upload_increments_upload_attempts(self, anon_client, vendor_with_token, document):
-        f = io.BytesIO(b"content")
+        f = io.BytesIO(b"%PDF-1.4 content")
         f.name = "doc.pdf"
         anon_client.post(
             public_upload_url(vendor_with_token._plain_token),
@@ -835,7 +833,7 @@ class TestVendorPublicUploadView:
         assert document.upload_attempts == 1
 
     def test_upload_missing_document_id_400(self, anon_client, vendor_with_token):
-        f = io.BytesIO(b"content")
+        f = io.BytesIO(b"%PDF-1.4 content")
         f.name = "doc.pdf"
         res = anon_client.post(
             public_upload_url(vendor_with_token._plain_token),
@@ -845,7 +843,7 @@ class TestVendorPublicUploadView:
         assert res.status_code == 400
 
     def test_upload_already_uploaded_document_404(self, anon_client, vendor_with_token, uploaded_document):
-        f = io.BytesIO(b"content")
+        f = io.BytesIO(b"%PDF-1.4 content")
         f.name = "doc.pdf"
         res = anon_client.post(
             public_upload_url(vendor_with_token._plain_token),
@@ -855,7 +853,7 @@ class TestVendorPublicUploadView:
         assert res.status_code == 404
 
     def test_upload_invalid_token_returns_friendly_404(self, anon_client, document):
-        f = io.BytesIO(b"content")
+        f = io.BytesIO(b"%PDF-1.4 content")
         f.name = "doc.pdf"
         res = anon_client.post(
             public_upload_url("bad-token-xyz"),
@@ -866,7 +864,7 @@ class TestVendorPublicUploadView:
         assert "detail" in res.data
 
     def test_token_cleared_when_all_docs_uploaded(self, anon_client, vendor_with_token, document):
-        f = io.BytesIO(b"content")
+        f = io.BytesIO(b"%PDF-1.4 content")
         f.name = "doc.pdf"
         anon_client.post(
             public_upload_url(vendor_with_token._plain_token),
@@ -970,29 +968,13 @@ class TestDocumentDownloadTokenExpiry:
         doc.file.save("test.pdf", io.BytesIO(b"%PDF-1.4 fake"), save=True)
         return doc
 
-    def test_expired_token_returns_403(self, anon_client, vendor, doc_type):
+    def test_upload_token_does_not_grant_download(self, anon_client, vendor, doc_type):
         doc = self._document_with_file(vendor, doc_type)
         vendor.upload_token = "dl-token"
-        vendor.upload_token_expires_at = timezone.now() - timedelta(hours=1)
-        vendor.save()
-        res = anon_client.get(f"/api/vendors/documents/{doc.id}/download/?token=dl-token")
-        assert res.status_code == 403
-
-    def test_missing_expiry_field_treated_as_unauthorized(self, anon_client, vendor, doc_type):
-        doc = self._document_with_file(vendor, doc_type)
-        vendor.upload_token = "dl-token-2"
-        vendor.upload_token_expires_at = None
-        vendor.save()
-        res = anon_client.get(f"/api/vendors/documents/{doc.id}/download/?token=dl-token-2")
-        assert res.status_code == 403
-
-    def test_valid_unexpired_token_returns_200(self, anon_client, vendor, doc_type):
-        doc = self._document_with_file(vendor, doc_type)
-        vendor.upload_token = "dl-token-3"
         vendor.upload_token_expires_at = timezone.now() + timedelta(hours=1)
         vendor.save()
-        res = anon_client.get(f"/api/vendors/documents/{doc.id}/download/?token=dl-token-3")
-        assert res.status_code == 200
+        res = anon_client.get(f"/api/vendors/documents/{doc.id}/download/?token=dl-token")
+        assert res.status_code == 401
 
 # ── Industry mapper ───────────────────────────────────────────────────────────
 

@@ -11,7 +11,7 @@ from accounts.utils.email_verification import generate_verification_token, hash_
 from ai_validation import platform_metrics
 from ai_validation.models import DocumentValidation, ManualReviewQueue
 from ai_validation.platform_metrics import (
-    PROCESSING_METRIC, QUEUE_METRIC, PlatformQueueCollector, register_platform_collector,
+    PROCESSING_METRIC, QUEUE_METRIC, STUCK_METRIC, PlatformQueueCollector, register_platform_collector,
 )
 from vendors.models import Document, DocumentType, Industry, Vendor
 
@@ -50,7 +50,7 @@ def readings():
 class TestPlatformQueueCollector:
 
     def test_empty_database_reports_zeros(self):
-        assert readings() == {QUEUE_METRIC: 0, PROCESSING_METRIC: 0}
+        assert readings() == {QUEUE_METRIC: 0, PROCESSING_METRIC: 0, STUCK_METRIC: 0}
 
     def test_counts_are_platform_wide(self):
         org_a, org_b = make_org("A", "a@corp.com"), make_org("B", "b@corp.com")
@@ -61,7 +61,7 @@ class TestPlatformQueueCollector:
         make_validation(org_b, "Five", status="processing")
         make_validation(org_b, "Six", status="failed")
 
-        assert readings() == {QUEUE_METRIC: 2, PROCESSING_METRIC: 2}
+        assert readings() == {QUEUE_METRIC: 2, PROCESSING_METRIC: 2, STUCK_METRIC: 0}
 
     def test_failed_review_read_skips_only_that_sample(self, caplog):
         make_validation(make_org("A", "a@corp.com"), "One", status="processing")
@@ -71,7 +71,7 @@ class TestPlatformQueueCollector:
             with caplog.at_level("WARNING"):
                 result = readings()
 
-        assert result == {PROCESSING_METRIC: 1}
+        assert result == {PROCESSING_METRIC: 1, STUCK_METRIC: 0}
         assert QUEUE_METRIC in caplog.text
 
     def test_all_reads_failing_yields_no_samples_and_does_not_raise(self):
@@ -84,7 +84,7 @@ class TestPlatformQueueCollector:
     def test_describe_does_not_touch_the_database(self, django_assert_num_queries):
         with django_assert_num_queries(0):
             names = [family.name for family in PlatformQueueCollector().describe()]
-        assert set(names) == {QUEUE_METRIC, PROCESSING_METRIC}
+        assert set(names) == {QUEUE_METRIC, PROCESSING_METRIC, STUCK_METRIC}
 
 
 @pytest.mark.django_db

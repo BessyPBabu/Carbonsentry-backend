@@ -110,6 +110,11 @@ class LangChainClient:
                     step, (err or "")[:200],
                 )
 
+        try:
+            from ai_validation.metrics import gemini_fallback_counter
+            gemini_fallback_counter.labels(step=step).inc()
+        except Exception:
+            pass
         ok, result, err = self._try_model(
             self._fallback, _FALLBACK_MODEL, message, schema, step, timeout_seconds
         )
@@ -131,10 +136,23 @@ class LangChainClient:
         last_err = None
 
         for attempt in range(max_retries + 1):
+            if attempt > 0:
+                try:
+                    from ai_validation.metrics import gemini_retry_counter
+                    gemini_retry_counter.labels(step=step).inc()
+                except Exception:
+                    pass
             t0 = time.monotonic()
             try:
                 result = _timed_invoke(structured, message, timeout_seconds)
                 elapsed = round(time.monotonic() - t0, 2)
+                if result is None:
+                    last_err = "empty_structured_output"
+                    gemini_call_counter.labels(step=step, success="false").inc()
+                    logger.warning(
+                        "langchain_client: no structured output model=%s step=%s", model_name, step
+                    )
+                    continue
                 gemini_call_counter.labels(step=step, success="true").inc()
                 logger.info(
                     "langchain_client: ok model=%s step=%s attempt=%d elapsed=%.2fs",

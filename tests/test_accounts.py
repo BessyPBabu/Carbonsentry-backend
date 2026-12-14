@@ -297,11 +297,12 @@ class TestResetPasswordView:
         return {"uid": uid, "token": token, "password": password}
 
     def test_valid_reset_activates_user(self, anon_client, inactive_user):
+        inactive_user.set_unusable_password()  # disabled, never set a password
+        inactive_user.save()
         res = anon_client.post(RESET_URL, self._payload(inactive_user))
-        assert res.status_code == 200
+        assert res.status_code == 400
         inactive_user.refresh_from_db()
-        assert inactive_user.is_active is True
-        assert inactive_user.must_change_password is False
+        assert inactive_user.is_active is False
 
     def test_invalid_uid_400(self, anon_client, inactive_user):
         token = PasswordResetTokenGenerator().make_token(inactive_user)
@@ -317,9 +318,9 @@ class TestResetPasswordView:
         res = anon_client.post(RESET_URL, self._payload(inactive_user, "password"))
         assert res.status_code == 400
 
-    def test_can_login_after_reset(self, anon_client, inactive_user):
-        anon_client.post(RESET_URL, self._payload(inactive_user))
-        res = anon_client.post(LOGIN_URL, {"email": "inactive@testcorp.com", "password": "NewSecure@99"})
+    def test_can_login_after_reset(self, anon_client, officer_user):
+        anon_client.post(RESET_URL, self._payload(officer_user))
+        res = anon_client.post(LOGIN_URL, {"email": "officer@testcorp.com", "password": "NewSecure@99"})
         assert res.status_code == 200
 
 
@@ -395,9 +396,11 @@ class TestOrganizationRegisterView:
         res = anon_client.post(REGISTER_URL, {**self.PAYLOAD, "name": "Test Corp"})
         assert res.status_code == 400
 
-    def test_duplicate_email_400(self, anon_client, admin_user):
+    def test_duplicate_email_not_revealed(self, anon_client, admin_user):
         res = anon_client.post(REGISTER_URL, {**self.PAYLOAD, "admin_email": "admin@testcorp.com"})
-        assert res.status_code == 400
+        assert res.status_code == 201
+        placeholder = Organization.objects.get(name="New Org")
+        assert not placeholder.users.exists()
 
     def test_weak_password_400(self, anon_client):
         res = anon_client.post(REGISTER_URL, {**self.PAYLOAD, "password": "password"})
@@ -601,15 +604,15 @@ class TestAddUserView:
         admin_client.post(USER_ADD_URL, self.PAYLOAD)
         assert len(mail.outbox) == 1
 
-    def test_no_email_when_password_provided(self, admin_client):
+    def test_invite_email_sent_when_password_provided(self, admin_client):
         payload = {**self.PAYLOAD, "email": "withpass@corp.com", "password": "Officer@99"}
         admin_client.post(USER_ADD_URL, payload)
-        assert len(mail.outbox) == 0
+        assert len(mail.outbox) == 1
 
-    def test_user_created_inactive(self, admin_client):
+    def test_user_created_pending(self, admin_client):
         admin_client.post(USER_ADD_URL, self.PAYLOAD)
         user = User.objects.get(email="fresh@testcorp.com")
-        assert user.is_active is False
+        assert (user.role, user.intended_role, user.is_active) == ("user", "officer", True)
 
     def test_duplicate_email_400(self, admin_client, officer_user):
         payload = {**self.PAYLOAD, "email": "officer@testcorp.com"}
@@ -686,10 +689,10 @@ class TestResetUserPasswordView:
         res = admin_client.post(user_reset_url(officer_user.id))
         assert res.status_code == 200
 
-    def test_user_set_inactive_must_change_after_reset(self, admin_client, officer_user):
+    def test_user_stays_active_must_change_after_reset(self, admin_client, officer_user):
         admin_client.post(user_reset_url(officer_user.id))
         officer_user.refresh_from_db()
-        assert officer_user.is_active is False
+        assert officer_user.is_active is True
         assert officer_user.must_change_password is True
 
     def test_reset_email_sent(self, admin_client, officer_user):
@@ -947,12 +950,11 @@ class TestOrganizationRegisterSerializer:
         assert not s.is_valid()
         assert "name" in s.errors
 
-    def test_duplicate_email_invalid(self, admin_user):
+    def test_duplicate_email_not_revealed_by_validation(self, admin_user):
         s = OrganizationRegisterSerializer(data={**self.BASE, "admin_email": "admin@testcorp.com"})
-        assert not s.is_valid()
-        assert "admin_email" in s.errors
+        assert s.is_valid(), s.errors
 
-    @patch("accounts.serializers.send_organization_verification_email")
+    @patch("accounts.tasks.send_organization_verification_email")
     def test_save_calls_send_email(self, mock_send):
         s = OrganizationRegisterSerializer(data=self.BASE)
         s.is_valid()

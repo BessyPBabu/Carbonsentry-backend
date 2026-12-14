@@ -11,6 +11,7 @@ from vendors.views.vendor_views import (
     VendorDetailView,
     VendorDocumentListView,
     VendorSendEmailsView,  
+    VendorEmailJobView,
 )
 from vendors.views.document_views import (
     DocumentListView,
@@ -28,6 +29,7 @@ urlpatterns = [
     path("bulk-upload/", VendorBulkUploadView.as_view(), name="vendor-bulk-upload"),
     
     path("send-emails/", VendorSendEmailsView.as_view(), name="vendor-send-emails"),
+    path("send-emails/<uuid:job_id>/", VendorEmailJobView.as_view(), name="vendor-email-job"),
     
     path("", VendorListCreateView.as_view(), name="vendor-list-create"),
     path("<uuid:vendor_id>/", VendorDetailView.as_view(), name="vendor-detail"),

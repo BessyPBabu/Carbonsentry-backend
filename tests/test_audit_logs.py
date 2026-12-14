@@ -135,12 +135,13 @@ class TestLogAction:
             log_action(action="vendor_created", entity_type="Vendor", entity_id="x")
         
 
-    def test_ip_from_forwarded_header(self, verified_org, admin_user):
+    def test_ip_from_forwarded_header(self, verified_org, admin_user, settings):
         from unittest.mock import MagicMock
         request = MagicMock()
         request.user = admin_user
         request.user.organization = verified_org
-        request.META = {"HTTP_X_FORWARDED_FOR": "10.0.0.1, 192.168.1.1"}
+        settings.TRUSTED_PROXIES = ["192.168.1.1"]
+        request.META = {"REMOTE_ADDR": "192.168.1.1", "HTTP_X_FORWARDED_FOR": "203.0.113.9, 10.0.0.1"}
 
         log_action(action="vendor_created", entity_type="Vendor", entity_id="x", request=request)
         log = AuditLog.objects.get(action="vendor_created")
@@ -162,9 +163,9 @@ class TestAuditLogViewSet:
         res = officer_client.get(AUDIT_LOG_URL)
         assert res.status_code == 200
 
-    def test_viewer_can_list(self, viewer_client, audit_log):
+    def test_viewer_cannot_list(self, viewer_client, audit_log):
         res = viewer_client.get(AUDIT_LOG_URL)
-        assert res.status_code == 200
+        assert res.status_code == 403
 
     def test_response_has_pagination(self, admin_client, audit_log):
         res = admin_client.get(AUDIT_LOG_URL)

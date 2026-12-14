@@ -16,7 +16,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 RECORD_SCRIPT = """
 from ai_validation import metrics
-metrics.validation_counter.labels(status="valid").inc(3)
+metrics.validation_counter.labels(status="valid", document_type="x").inc(3)
 metrics.active_validations.inc()
 metrics.confidence_histogram.observe(80)
 print("ok")
@@ -53,7 +53,7 @@ class TestMetricsImport:
         assert list(tmp_path.glob("counter_*.db"))
 
         registry = collect(tmp_path)
-        assert registry.get_sample_value("carbonsentry_validations_total", {"status": "valid"}) == 3
+        assert registry.get_sample_value("carbonsentry_validations_total", {"status": "valid", "document_type": "x"}) == 3
         assert registry.get_sample_value("carbonsentry_active_validations") == 1
         assert registry.get_sample_value("carbonsentry_confidence_score_count") == 1
 
@@ -78,7 +78,7 @@ class TestMetricsImport:
         assert run_python(RECORD_SCRIPT, tmp_path).returncode == 0
 
         registry = collect(tmp_path)
-        assert registry.get_sample_value("carbonsentry_validations_total", {"status": "valid"}) == 6
+        assert registry.get_sample_value("carbonsentry_validations_total", {"status": "valid", "document_type": "x"}) == 6
         assert registry.get_sample_value("carbonsentry_active_validations") == 2
 
 
@@ -214,24 +214,30 @@ class TestPipelineCounters:
                 return None
 
     def test_success_increments_valid(self, task_document):
-        before = sample("carbonsentry_validations_total", {"status": "valid"})
+        before = sample("carbonsentry_validations_total", {"status": "valid", "document_type": "Report"})
         self.run_task(task_document, self.fake_validation())
-        assert sample("carbonsentry_validations_total", {"status": "valid"}) == before + 1
+        assert sample("carbonsentry_validations_total", {"status": "valid", "document_type": "Report"}) == before + 1
 
     def test_manual_review_increments_manual_review(self, task_document):
-        before = sample("carbonsentry_validations_total", {"status": "manual_review"})
+        before = sample("carbonsentry_validations_total", {"status": "manual_review", "document_type": "Report"})
         self.run_task(task_document, self.fake_validation(manual_review=True))
-        assert sample("carbonsentry_validations_total", {"status": "manual_review"}) == before + 1
+        assert sample("carbonsentry_validations_total", {"status": "manual_review", "document_type": "Report"}) == before + 1
 
     def test_failed_validation_increments_failed(self, task_document):
-        before = sample("carbonsentry_validations_total", {"status": "failed"})
+        before = sample("carbonsentry_validations_total", {"status": "failed", "document_type": "Report"})
         self.run_task(task_document, self.fake_validation(status="failed"))
-        assert sample("carbonsentry_validations_total", {"status": "failed"}) == before + 1
+        assert sample("carbonsentry_validations_total", {"status": "failed", "document_type": "Report"}) == before + 1
 
     def test_pipeline_exception_increments_failed(self, task_document):
-        before = sample("carbonsentry_validations_total", {"status": "failed"})
+        before = sample("carbonsentry_validations_total", {"status": "failed", "document_type": "Report"})
         self.run_task(task_document, error=RuntimeError("gemini down"))
-        assert sample("carbonsentry_validations_total", {"status": "failed"}) >= before + 1
+        assert sample("carbonsentry_validations_total", {"status": "failed", "document_type": "Report"}) >= before + 1
+
+    def test_started_counter_increments_by_document_type(self, task_document):
+        labels = {"document_type": "Report"}
+        before = sample("carbonsentry_validations_started_total", labels)
+        self.run_task(task_document, self.fake_validation())
+        assert sample("carbonsentry_validations_started_total", labels) == before + 1
 
     def test_active_validations_returns_to_baseline(self, task_document):
         before = sample("carbonsentry_active_validations")

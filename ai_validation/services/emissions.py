@@ -65,9 +65,19 @@ def _in_range(reference, date_from, date_to):
     return True
 
 
-def _candidate_metadata():
+def _default_as_of(date_to):
+    """Expiry is judged at the end of a past period, otherwise today."""
+    today = date.today()
+    return min(date_to, today) if date_to else today
+
+
+def _candidate_metadata(as_of):
+    statuses = COUNTED_DOCUMENT_STATUSES
+    # A document that has expired since was still good for a past period
+    if as_of < date.today():
+        statuses = (*statuses, 'expired')
     return ExtractedMetadata.objects.filter(
-        document__status__in=COUNTED_DOCUMENT_STATUSES,
+        document__status__in=statuses,
         document_validation__status='completed',
         co2_value__isnull=False,
     ).select_related('document', 'document__document_type', 'document_validation')
@@ -116,22 +126,22 @@ def _build_selection(candidates, as_of, date_from, date_to):
 
 def select_emission_documents(vendor, as_of=None, date_from=None, date_to=None):
     if as_of is None:
-        as_of = date.today()
+        as_of = _default_as_of(date_to)
 
-    candidates = _candidate_metadata().filter(document__vendor=vendor)
+    candidates = _candidate_metadata(as_of).filter(document__vendor=vendor)
     return _build_selection(candidates, as_of, date_from, date_to)
 
 
-def select_organization_emissions(organization, as_of=None):
+def select_organization_emissions(organization, as_of=None, date_from=None, date_to=None):
     if as_of is None:
-        as_of = date.today()
+        as_of = _default_as_of(date_to)
 
     by_vendor = {}
-    candidates = _candidate_metadata().filter(document__vendor__organization=organization)
+    candidates = _candidate_metadata(as_of).filter(document__vendor__organization=organization)
     for meta in candidates:
         by_vendor.setdefault(meta.document.vendor_id, []).append(meta)
 
     return {
-        vendor_id: _build_selection(metas, as_of, None, None)
+        vendor_id: _build_selection(metas, as_of, date_from, date_to)
         for vendor_id, metas in by_vendor.items()
     }

@@ -68,6 +68,7 @@ MIDDLEWARE = [
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "audit_logs.context.AuditContextMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
     "django_prometheus.middleware.PrometheusAfterMiddleware",
@@ -86,6 +87,9 @@ CORS_ALLOWED_ORIGINS = _csv_env(
 
 CSRF_TRUSTED_ORIGINS = _csv_env("CSRF_TRUSTED_ORIGINS", "http://localhost")
 
+# Proxy IPs / CIDRs whose X-Forwarded-For is believed in audit entries
+TRUSTED_PROXIES = _csv_env("TRUSTED_PROXIES", "")
+
 # CORS_ALLOW_ALL_ORIGINS = False
 
 CORS_ALLOW_HEADERS = [
@@ -96,6 +100,7 @@ CORS_ALLOW_HEADERS = [
     'dnt',
     'origin',
     'user-agent',
+    'x-chat-session',
     'x-csrftoken',
     'x-requested-with',
 ]
@@ -165,6 +170,9 @@ AUTH_PASSWORD_VALIDATORS = [
 ]
 
 
+PASSWORD_RESET_TIMEOUT = 60 * 60 * 24  # 24 hours, as the emails state
+
+
 # Internationalization
 # https://docs.djangoproject.com/en/6.0/topics/i18n/
 
@@ -183,12 +191,13 @@ STATICFILES_STORAGE = "whitenoise.storage.CompressedManifestStaticFilesStorage"
 
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
+MAX_DOCUMENT_UPLOAD_MB = 10
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
-        'rest_framework_simplejwt.authentication.JWTAuthentication',
+        'accounts.authentication.PasswordChangeEnforcingJWTAuthentication',
     ),
     'DEFAULT_PERMISSION_CLASSES': (
         "accounts.permissions.password_enforcement.EnforcePasswordChange",
@@ -200,8 +209,10 @@ REST_FRAMEWORK = {
         'login': '5/min',
         'password_reset': '5/min',
         'register': '10/hour',
+        'resend_verification': '5/min',
         'otp_verify': '20/min',
         'token_validate': '30/min',
+        'vendor_history': '60/min',
     },
 }
 
@@ -324,8 +335,16 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'vendors.tasks.send_document_expiry_reminders',
         'schedule': crontab(hour=3, minute=30),
     },
+    'recover-stuck-validations': {
+        'task': 'ai_validation.tasks.recover_stuck_validations',
+        'schedule': crontab(minute='*/5'),
+    },
 }
 DOCUMENT_EXPIRY_REMINDER_DAYS = int(os.getenv('DOCUMENT_EXPIRY_REMINDER_DAYS', 30))
+RISK_EMISSION_CHANGE_PCT = float(os.getenv('RISK_EMISSION_CHANGE_PCT', 50))
+RISK_PEER_ZSCORE = float(os.getenv('RISK_PEER_ZSCORE', 2.0))
+RISK_PEER_MIN_COUNT = int(os.getenv('RISK_PEER_MIN_COUNT', 3))
+RISK_PEER_MIN_DIFFERENCE_PCT = float(os.getenv('RISK_PEER_MIN_DIFFERENCE_PCT', 50))
 CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
 
 GEMINI_API_KEY =os.getenv('GEMINI_API_KEY')

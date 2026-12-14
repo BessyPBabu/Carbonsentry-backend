@@ -1,8 +1,11 @@
+from django.utils import timezone
 from rest_framework import serializers
+from vendors.models import Document
 from .models import (
     DocumentValidation, ExtractedMetadata, VendorRiskProfile,
     ManualReviewQueue, AIAuditLog, IndustryEmissionThreshold
 )
+from .services.risk_calculator import expired_documents_q
 
 
 class ExtractedMetadataSerializer(serializers.ModelSerializer):
@@ -44,6 +47,7 @@ class VendorRiskProfileSerializer(serializers.ModelSerializer):
     vendor_id = serializers.UUIDField(source='vendor.id', read_only=True)
     vendor_name = serializers.CharField(source='vendor.name', read_only=True)
     vendor_industry = serializers.CharField(source='vendor.industry.name', read_only=True)
+    has_expired_documents = serializers.SerializerMethodField()
     
     class Meta:
         model = VendorRiskProfile
@@ -53,8 +57,18 @@ class VendorRiskProfileSerializer(serializers.ModelSerializer):
             'total_documents', 'validated_documents', 'flagged_documents',
             'total_co2_emissions', 'exceeds_threshold',
             'avg_document_confidence',
+            'risk_explanation', 'has_expired_documents',
             'created_at', 'updated_at'
         ]
+        read_only_fields = ['risk_explanation']
+
+    def get_has_expired_documents(self, obj):
+        annotated = getattr(obj, 'has_expired_documents', None)
+        if annotated is not None:
+            return bool(annotated)
+        return Document.objects.filter(
+            expired_documents_q(timezone.localdate()), vendor_id=obj.vendor_id,
+        ).exists()
 
 
 class ManualReviewQueueSerializer(serializers.ModelSerializer):

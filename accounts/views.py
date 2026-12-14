@@ -1,10 +1,13 @@
 import logging
 from django.conf import settings
+from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from rest_framework.views import APIView
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import generics, status, filters
+from rest_framework.exceptions import ValidationError
 from .models import User, Organization
 from .serializers import (
     OrganizationRegisterSerializer,
@@ -12,15 +15,18 @@ from .serializers import (
     UserListSerializer,
     AddUserSerializer,
     EditUserSerializer,
+    ResendVerificationSerializer,
 )
-from .permissions import IsAdmin
-from .throttling import RegisterRateThrottle
-from .utils.passwords import generate_temp_password
-from .utils.email_verification import (
-    hash_token,
-    is_verification_token_valid,
-    send_password_reset_email,
+from .permissions import IsAdmin, IsViewerReadOnly
+from .throttling import RegisterRateThrottle, ResendVerificationRateThrottle
+from .tasks import (
+    enqueue,
+    queue_invite,
+    queue_temp_password,
+    resend_verification_email_task,
 )
+from .utils.email_verification import hash_token, is_verification_token_valid
+from audit_logs.services import log_action
 
 logger = logging.getLogger("accounts.views")
 
@@ -35,12 +41,6 @@ class OrganizationRegisterView(APIView):
 
         organization = serializer.save()
 
-        logger.info(
-            "org.registered | org_id=%s admin_email=%s",
-            organization.id,
-            organization.primary_email,
-        )
-
         return Response(
             {
                 "message": "Registration successful! Please check your email to verify your account.",
@@ -49,7 +49,23 @@ class OrganizationRegisterView(APIView):
             },
             status=status.HTTP_201_CREATED,
         )
-    
+
+class ResendVerificationView(APIView):
+    permission_classes = [AllowAny]
+    throttle_classes   = [ResendVerificationRateThrottle]
+
+    def post(self, request):
+        serializer = ResendVerificationSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        # The lookup happens in the task: identical work for every email
+        enqueue(resend_verification_email_task, serializer.validated_data["email"])
+
+        return Response({
+            "message": "If an unverified account exists with this email, a new verification link has been sent.",
+        })
+
+
 class VerifyOrganizationEmailView(APIView):
     permission_classes = [AllowAny]
 
@@ -91,7 +107,7 @@ class VerifyOrganizationEmailView(APIView):
                 return Response(
                     {
                         "error": "Verification link expired",
-                        "message": "This verification link has expired. Please contact support."
+                        "message": "This verification link has expired. Please request a new verification link."
                     },
                     status=status.HTTP_400_BAD_REQUEST,
                 )
@@ -162,12 +178,12 @@ class OrganizationMeView(APIView):
 
     def get_permissions(self):
         if self.request.method == "GET":
-            return [IsAuthenticated()]
+            return [IsAuthenticated(), IsViewerReadOnly()]
         return [IsAuthenticated(), IsAdmin()]
 
 
 class UserMeView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsViewerReadOnly]
 
     def get(self, request):
         user = request.user
@@ -177,6 +193,7 @@ class UserMeView(APIView):
             "email": user.email,
             "full_name": user.full_name,
             "role": user.role,
+            "intended_role": user.intended_role,
             "is_active": user.is_active,
             "must_change_password": user.must_change_password,
             "organization": {
@@ -193,10 +210,31 @@ class UserListView(generics.ListAPIView):
     filter_backends = [filters.SearchFilter]
     search_fields = ["email", "full_name"]
 
+    ORDERING_FIELDS = ("full_name", "email", "role")
+
     def get_queryset(self):
-        return User.objects.filter(
+        queryset = User.objects.filter(
             organization=self.request.user.organization
         )
+        params = self.request.query_params
+
+        role = params.get("role")
+        if role in (User.Role.OFFICER, User.Role.VIEWER):
+            queryset = queryset.filter(
+                Q(role=role) | Q(role=User.Role.PENDING, intended_role=role)
+            )
+        elif role:
+            queryset = queryset.filter(role=role)
+
+        account_status = params.get("status")
+        if account_status in ("active", "inactive"):
+            queryset = queryset.filter(is_active=account_status == "active")
+
+        ordering = params.get("ordering")
+        if ordering in self.ORDERING_FIELDS:
+            queryset = queryset.order_by(ordering, "id")
+
+        return queryset
 
 
 class AddUserView(generics.CreateAPIView):
@@ -217,6 +255,28 @@ class EditUserView(generics.RetrieveUpdateDestroyAPIView):
             organization=self.request.user.organization
         )
 
+    def perform_destroy(self, instance):
+        if instance.pk == self.request.user.pk:
+            raise ValidationError({"error": "You cannot delete your own account"})
+        details = {
+            "target_email": instance.email,
+            "full_name": instance.full_name,
+            "role": instance.role,
+            "is_active": instance.is_active,
+        }
+        user_id = str(instance.id)
+        with transaction.atomic():
+            instance.delete()
+            log_action(
+                action="user_deleted",
+                entity_type="User",
+                entity_id=user_id,
+                organization=self.request.user.organization,
+                actor=self.request.user,
+                request=self.request,
+                details=details,
+            )
+
 
 class ResetUserPasswordView(APIView):
     permission_classes = [IsAuthenticated, IsAdmin]
@@ -228,25 +288,38 @@ class ResetUserPasswordView(APIView):
                 organization=request.user.organization,
             )
 
-            temp_password = generate_temp_password()
-            user.set_password(temp_password)
-            user.must_change_password = True
-            user.is_active = False
-            user.save(update_fields=["password", "must_change_password", "is_active"])
+            if not user.is_active:
+                return Response(
+                    {"error": "This account is disabled. Enable it before resetting the password."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
-            send_password_reset_email(user, temp_password)
-
-            logger.info(
-                "user.password_reset_by_admin | target=%s by_admin=%s",
-                user.email,
-                request.user.email,
+            queue_temp_password(user)
+            user.refresh_from_db(fields=["email_status"])
+            log_action(
+                action="password_reset_by_admin",
+                entity_type="User",
+                entity_id=str(user.id),
+                organization=user.organization,
+                actor=request.user,
+                request=request,
+                details={"target_email": user.email, "email_status": user.email_status},
             )
 
+            logger.info(
+                "user.password_reset_by_admin | target_id=%s by_admin=%s email_status=%s",
+                user.id,
+                request.user.email,
+                user.email_status,
+            )
+
+            if user.email_status == User.EmailStatus.FAILED:
+                message = "The email could not be sent, so the password was not changed. Please try again."
+            else:
+                message = f"A temporary password is being emailed to {user.email}"
+
             return Response(
-                {
-                    "message": f"Password reset successful. A temporary password has been sent to {user.email}",
-                    "email_sent": True,
-                },
+                {"message": message, "email_status": user.email_status},
                 status=status.HTTP_200_OK,
             )
 
@@ -269,3 +342,32 @@ class ResetUserPasswordView(APIView):
                 {"error": "Password reset failed. Please try again."},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+
+
+class ResendInviteView(APIView):
+    permission_classes = [IsAuthenticated, IsAdmin]
+
+    def post(self, request, user_id):
+        user = User.objects.filter(
+            id=user_id, organization=request.user.organization
+        ).first()
+        if not user:
+            return Response({"error": "User not found"}, status=status.HTTP_404_NOT_FOUND)
+        if user.role != User.Role.PENDING or not user.is_active:
+            return Response(
+                {"error": "An invite can only be resent to an enabled user who has not set a password."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        queue_invite(user)
+        user.refresh_from_db(fields=["email_status"])
+        logger.info(
+            "user.invite_resent | target_id=%s by_admin=%s email_status=%s",
+            user.id, request.user.email, user.email_status,
+        )
+
+        if user.email_status == User.EmailStatus.FAILED:
+            message = "The invite email could not be sent. Please try again."
+        else:
+            message = f"A new invite is being emailed to {user.email}"
+        return Response({"message": message, "email_status": user.email_status})

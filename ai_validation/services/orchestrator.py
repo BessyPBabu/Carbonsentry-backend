@@ -1,7 +1,12 @@
 import logging
+import re
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout, as_completed
+from datetime import date
 from decimal import Decimal
 
+from celery.exceptions import SoftTimeLimitExceeded
+from django.db import transaction
 from django.utils import timezone
 
 from .document_preprocessor import DocumentPreprocessor
@@ -11,12 +16,66 @@ from .authenticity_analyzer import AuthenticityAnalyzer
 from .metadata_extractor import MetadataExtractor
 from .risk_calculator import RiskCalculator
 from .units import to_tonnes
+from .run_guard import StaleRun, current_run
+from .errors import AIServiceError
+from audit_logs.context import SYSTEM
+from audit_logs.services import log_action
 from ..models import DocumentValidation, ManualReviewQueue
-from ..constants import MIN_AUTO_APPROVE_CONFIDENCE
+from ..constants import MIN_AUTO_APPROVE_CONFIDENCE, VALID_DOCUMENT_TYPES
 
 logger = logging.getLogger(__name__)
 
 _PARALLEL_TIMEOUT = 45
+
+_EMISSION_TYPES = ("Emission Report", "GHG Inventory Report")
+
+# Names that describe the same kind of document, so neither counts as a mismatch for the other
+_EQUIVALENT_TYPES = (
+    set(_EMISSION_TYPES),
+    {"Carbon Credit Certificate", "Carbon Offset Certificate"},
+)
+
+# Plain-English reason per preprocessing / input gate error code
+_FAILURE_REASONS = {
+    "file_not_found": "The file could not be found",
+    "file_too_small": "The file is empty or too small to be a readable document",
+    "file_is_empty": "The file is empty or too small to be a readable document",
+    "file_too_large": "The file is larger than the upload limit",
+    "unsupported_extension": "The file type is not supported",
+    "unsupported_mime": "The file type is not supported",
+    "blank_or_corrupt": "The file is blank or corrupt",
+    "blank_page": "The document page is blank, so it could not be read",
+    "pdf_encrypted": "The PDF is password protected",
+    "pdf_no_pages": "The PDF has no pages",
+    "pdf_error": "The file is corrupt or could not be opened",
+    "image_error": "The file is corrupt or could not be opened",
+}
+
+_LEGAL_SUFFIXES = frozenset({
+    "ltd", "limited", "pvt", "private", "inc", "incorporated", "llc", "llp", "plc",
+    "corp", "corporation", "co", "company", "gmbh", "the",
+})
+
+
+def _name_tokens(name) -> list[str]:
+    text = unicodedata.normalize("NFKC", str(name)).lower().replace(".", "").replace("&", " and ")
+    return [t for t in re.split(r"[\W_]+", text) if t and t not in _LEGAL_SUFFIXES]
+
+
+def _names_match(found, expected) -> bool:
+    a, b = _name_tokens(found), _name_tokens(expected)
+    if not a or not b:
+        return True
+    short, long = sorted(("".join(a), "".join(b)), key=len)
+    if short == long:
+        return True
+    padded_a, padded_b = f" {' '.join(a)} ", f" {' '.join(b)} "
+    return padded_a in padded_b or padded_b in padded_a
+
+
+def _is_expired(metadata) -> bool:
+    expiry = getattr(metadata, "expiry_date", None)
+    return isinstance(expiry, date) and expiry < date.today()
 
 
 class ValidationOrchestrator:
@@ -31,11 +90,19 @@ class ValidationOrchestrator:
     def validate_document(self, document, validation) -> DocumentValidation:
         logger.info("orchestrator: start document=%s validation=%s", document.id, validation.id)
 
+        # The file this run is about; set by the task when it took the document
+        if vars(validation).get("run_file_name") is None:
+            validation.run_file_name = (
+                type(document).objects.filter(pk=document.pk)
+                .values_list("file", flat=True).first() or ""
+            )
+
         if validation.status != "processing":
             validation.status = "processing"
             if not validation.started_at:
                 validation.started_at = timezone.now()
-            validation.save(update_fields=["status", "started_at"])
+            with self._guard(validation):
+                validation.save(update_fields=["status", "started_at"])
 
         file_path = document.file.path if document.file else ""
 
@@ -49,6 +116,10 @@ class ValidationOrchestrator:
         self._step(validation, "readability")
         ok, image_b64, err = self.preprocessor.process(file_path)
         if not ok:
+            if err == "poppler_not_installed":
+                raise AIServiceError(
+                    err, "Document processing service unavailable, validation did not finish"
+                )
             return self._fail(validation, "preprocessing", err)
 
         # ── Parallel: relevance + authenticity ──────────────────────────────
@@ -56,7 +127,7 @@ class ValidationOrchestrator:
         rel_result, auth_result = self._parallel_classify(image_b64, validation, file_path)
 
         validation.is_relevant = rel_result.get("is_relevant", True)
-        validation.detected_document_type = rel_result.get("document_type", "Emission Report")
+        validation.detected_document_type = rel_result.get("document_type", "")
         validation.relevance_confidence = rel_result.get("confidence")
 
         validation.authenticity_score = auth_result.get("score")
@@ -66,11 +137,12 @@ class ValidationOrchestrator:
         validation.readability_score = None
         validation.readability_issues = []
 
-        validation.save(update_fields=[
-            "is_relevant", "detected_document_type", "relevance_confidence",
-            "authenticity_score", "authenticity_indicators", "authenticity_red_flags",
-            "readability_passed", "readability_score", "readability_issues",
-        ])
+        with self._guard(validation):
+            validation.save(update_fields=[
+                "is_relevant", "detected_document_type", "relevance_confidence",
+                "authenticity_score", "authenticity_indicators", "authenticity_red_flags",
+                "readability_passed", "readability_score", "readability_issues",
+            ])
 
         # Early exit: clearly irrelevant — skip extraction to save time and API cost
         if not validation.is_relevant and (rel_result.get("confidence") or 0) >= 70:
@@ -81,27 +153,32 @@ class ValidationOrchestrator:
             validation.overall_confidence = Decimal("20.0")
             validation.requires_manual_review = True
             validation.flagged_reason = "Document is not a carbon compliance document"
-            validation.save(update_fields=["overall_confidence", "requires_manual_review", "flagged_reason"])
-            self._queue(validation, "high", "Not a compliance document")
+            with self._guard(validation):
+                validation.save(update_fields=["overall_confidence", "requires_manual_review", "flagged_reason"])
+                self._queue(validation, "high", "Not a compliance document")
             return self._complete(validation, document, metadata=None)
 
         # ── Extraction ───────────────────────────────────────────────────────
         self._step(validation, "extraction")
         ok, metadata, err = self.extractor.extract(image_b64, validation, file_path)
         if not ok:
-            return self._fail(validation, "extraction", err)
+            raise AIServiceError(f"extraction: {err}")
 
         # ── Confidence + flag decision ────────────────────────────────────────
         confidence = self._confidence(validation, metadata)
         validation.overall_confidence = confidence
 
         should_flag, flag_reason = self._flag_decision(validation, metadata)
+        # An expired document needs a new upload, not a review
+        if _is_expired(metadata):
+            should_flag, flag_reason = False, "document_expired"
         validation.requires_manual_review = should_flag
-        validation.flagged_reason = flag_reason if should_flag else ""
-        validation.save(update_fields=["overall_confidence", "requires_manual_review", "flagged_reason"])
+        validation.flagged_reason = flag_reason
+        with self._guard(validation):
+            validation.save(update_fields=["overall_confidence", "requires_manual_review", "flagged_reason"])
 
-        if should_flag:
-            self._queue(validation, self._priority(validation), flag_reason)
+            if should_flag:
+                self._queue(validation, self._priority(validation), flag_reason)
 
         return self._complete(validation, document, metadata)
 
@@ -111,26 +188,24 @@ class ValidationOrchestrator:
         rel_result = None
         auth_result = None
 
-        
         pool = ThreadPoolExecutor(max_workers=2)
         try:
             f_rel = pool.submit(self.relevance.classify, image_b64, validation, file_path)
             f_auth = pool.submit(self.authenticity.analyze, image_b64, validation, file_path)
 
             for future in as_completed([f_rel, f_auth], timeout=_PARALLEL_TIMEOUT):
-                try:
-                    _, result, _ = future.result()
-                    if future is f_rel:
-                        rel_result = result
-                    else:
-                        auth_result = result
-                except Exception as exc:
-                    logger.warning("orchestrator: parallel step error — %s", exc)
+                ok, result, err = future.result()
+                if not ok or result is None:
+                    step = "relevance" if future is f_rel else "authenticity"
+                    raise AIServiceError(f"{step}: {err}")
+                if future is f_rel:
+                    rel_result = result
+                else:
+                    auth_result = result
 
-        except FuturesTimeout:
+        except FuturesTimeout as exc:
             # Threads that didn't finish continue in the background — they may still
-            # write audit log rows but cannot affect the validation result since we
-            # fall back to defaults below. This is acceptable.
+            # write audit log rows but cannot affect the validation result.
             logger.warning(
                 "orchestrator: parallel classify timed out after %ds validation=%s "
                 "rel_done=%s auth_done=%s",
@@ -139,17 +214,18 @@ class ValidationOrchestrator:
                 rel_result is not None,
                 auth_result is not None,
             )
+            raise AIServiceError("parallel_classify_timeout") from exc
+        except (AIServiceError, SoftTimeLimitExceeded):
+            raise
         except Exception as exc:
             logger.error("orchestrator: parallel classify unexpected error — %s", exc)
+            raise AIServiceError(str(exc)) from exc
         finally:
             # Non-blocking — if threads are still running we let them finish in the
             # background rather than blocking the Celery task waiting for them.
             pool.shutdown(wait=False)
 
-        return (
-            rel_result or self.relevance._default(),
-            auth_result or self.authenticity._default(),
-        )
+        return rel_result, auth_result
 
     def _confidence(self, validation, metadata) -> Decimal:
         score = 0.0
@@ -194,16 +270,28 @@ class ValidationOrchestrator:
             reasons.append("irrelevant_document")
 
         if metadata and metadata.expiry_date:
-            from datetime import date
             if metadata.expiry_date < date.today():
                 reasons.append("document_expired")
 
+        requested = validation.document.document_type.name
+        detected = validation.detected_document_type
         if (
-            metadata
-            and metadata.co2_value is None
-            and validation.detected_document_type in ("Emission Report", "GHG Inventory Report")
+            requested in VALID_DOCUMENT_TYPES
+            and detected in VALID_DOCUMENT_TYPES
+            and requested != detected
+            and not any({requested, detected} <= group for group in _EQUIVALENT_TYPES)
         ):
+            reasons.append("document_type_mismatch")
+
+        raw = getattr(metadata, "raw_extracted_data", None)
+        has_content = isinstance(raw, dict)
+        is_emission = detected in _EMISSION_TYPES or (has_content and requested in _EMISSION_TYPES)
+
+        if metadata and metadata.co2_value is None and is_emission:
             reasons.append("missing_co2_value")
+
+        if has_content:
+            reasons.extend(self._content_reasons(validation, metadata, raw, is_emission))
 
         if metadata and metadata.co2_value is not None:
             try:
@@ -221,6 +309,30 @@ class ValidationOrchestrator:
             return True, ";".join(reasons)
         return False, ""
 
+    def _content_reasons(self, validation, metadata, raw: dict, is_emission: bool) -> list[str]:
+        issues = list(raw.get("issues") or [])
+        reasons = list(issues)
+
+        vendor_name = raw.get("vendor_name")
+        if not vendor_name:
+            reasons.append("missing_vendor_name")
+        elif not _names_match(vendor_name, validation.document.vendor.name):
+            reasons.append("vendor_name_mismatch")
+
+        if not metadata.issuing_authority:
+            reasons.append("missing_issuing_authority")
+
+        if not metadata.issue_date and not {"invalid_issue_date", "future_issue_date"} & set(issues):
+            reasons.append("missing_issue_date")
+
+        if metadata.co2_value is not None and not metadata.co2_unit:
+            reasons.append("unknown_co2_unit")
+
+        if is_emission and not raw.get("reporting_period"):
+            reasons.append("missing_reporting_period")
+
+        return reasons
+
     def _priority(self, validation) -> str:
         red_flags = validation.authenticity_red_flags or []
         if len(red_flags) >= 3:
@@ -232,12 +344,19 @@ class ValidationOrchestrator:
             return "medium"
         return "low"
 
+    def _guard(self, validation):
+        return current_run(validation.document_id, validation.run_file_name)
+
     def _queue(self, validation, priority: str, reason: str):
         try:
-            ManualReviewQueue.objects.get_or_create(
-                document_validation=validation,
-                defaults={"priority": priority, "reason": reason[:255]},
-            )
+            # A resolved review belongs to an earlier run and must not suppress a new one
+            if not ManualReviewQueue.objects.filter(
+                document_validation=validation, status__in=("pending", "in_progress"),
+            ).exists():
+                with transaction.atomic():
+                    ManualReviewQueue.objects.create(
+                        document_validation=validation, priority=priority, reason=reason[:255],
+                    )
         except Exception as exc:
             logger.error(
                 "orchestrator: review queue insert failed validation=%s — %s",
@@ -247,8 +366,11 @@ class ValidationOrchestrator:
 
     def _step(self, validation, step: str):
         try:
-            validation.current_step = step
-            validation.save(update_fields=["current_step"])
+            with self._guard(validation):
+                validation.current_step = step
+                validation.save(update_fields=["current_step"])
+        except StaleRun:
+            raise
         except Exception as exc:
             logger.warning("orchestrator: step save failed step=%s — %s", step, exc)
 
@@ -257,21 +379,42 @@ class ValidationOrchestrator:
         elapsed = self._elapsed(validation.started_at, completed_at)
 
         try:
-            validation.status = "completed"
-            validation.current_step = "completed"
-            validation.completed_at = completed_at
-            validation.total_processing_time_seconds = elapsed
-            validation.save(update_fields=[
-                "status", "current_step", "completed_at", "total_processing_time_seconds"
-            ])
+            with self._guard(validation):
+                validation.status = "completed"
+                validation.current_step = "completed"
+                validation.completed_at = completed_at
+                validation.total_processing_time_seconds = elapsed
+                validation.save(update_fields=[
+                    "status", "current_step", "completed_at", "total_processing_time_seconds"
+                ])
 
-            document.status = "flagged" if validation.requires_manual_review else "valid"
+                was_expired = document.status == "expired"
+                document.status = "flagged" if validation.requires_manual_review else "valid"
+                if _is_expired(metadata):
+                    document.status = "expired"
+                changed = ["status"]
 
-            if metadata and metadata.expiry_date:
-                document.expiry_date = metadata.expiry_date
+                if metadata and metadata.expiry_date:
+                    document.expiry_date = metadata.expiry_date
+                    changed.append("expiry_date")
 
-            document.save()
+                document.save(update_fields=changed)
 
+                if document.status == "expired" and not was_expired:
+                    log_action(
+                        action="document_expired",
+                        entity_type="Document",
+                        entity_id=str(document.id),
+                        organization=document.vendor.organization,
+                        actor=SYSTEM,
+                        details={
+                            "vendor_id": str(document.vendor_id),
+                            "expiry_date": str(document.expiry_date),
+                        },
+                    )
+
+        except StaleRun:
+            raise
         except Exception as exc:
             logger.error("orchestrator: complete save failed document=%s — %s", document.id, exc)
 
@@ -296,25 +439,29 @@ class ValidationOrchestrator:
             "orchestrator: fail validation=%s step=%s error=%s", validation.id, step, error
         )
         completed_at = timezone.now()
+        code = str(error or "").removeprefix("rejected_by_gate:").split(":")[0]
+        reason = _FAILURE_REASONS.get(code, "The file could not be read")
         try:
-            validation.status = "failed"
-            validation.current_step = step
-            validation.error_message = str(error or "")[:1000]
-            validation.completed_at = completed_at
-            validation.requires_manual_review = True
-            validation.flagged_reason = f"failed_at:{step}"
-            validation.total_processing_time_seconds = self._elapsed(
-                validation.started_at, completed_at
-            )
-            validation.save()
+            with self._guard(validation):
+                validation.status = "failed"
+                validation.current_step = step
+                validation.error_message = str(error or "")[:1000]
+                validation.completed_at = completed_at
+                validation.requires_manual_review = True
+                # The code is matched by the public upload page, the sentence is for people
+                validation.flagged_reason = f"failed_at:{step};{reason}"
+                validation.total_processing_time_seconds = self._elapsed(
+                    validation.started_at, completed_at
+                )
+                validation.save()
 
-            self._queue(validation, "high", f"Validation failed at {step}")
+                self._queue(validation, "high", reason)
 
-            try:
-                validation.document.status = "invalid"
-                validation.document.save(update_fields=["status"])
-            except Exception as exc:
-                logger.error("orchestrator: document status update failed — %s", exc)
+                try:
+                    validation.document.status = "invalid"
+                    validation.document.save(update_fields=["status"])
+                except Exception as exc:
+                    logger.error("orchestrator: document status update failed — %s", exc)
 
             try:
                 self.risk.calculate(validation.document.vendor)
@@ -324,6 +471,8 @@ class ValidationOrchestrator:
                     validation.id, exc,
                 )
 
+        except StaleRun:
+            raise
         except Exception as exc:
             logger.error(
                 "orchestrator: fail save itself failed validation=%s — %s", validation.id, exc

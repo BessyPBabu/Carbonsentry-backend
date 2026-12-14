@@ -6,7 +6,10 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
+from audit_logs.context import SYSTEM
 from audit_logs.services import log_action
+# Celery only autodiscovers <app>.tasks; this registers the email tasks on workers
+from vendors.services import email_tasks  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
@@ -55,11 +58,22 @@ def expire_overdue_documents(batch_size=EXPIRY_BATCH_SIZE):
                     'expiry_date': str(row['expiry_date']),
                 },
                 organization=_organization(organizations, row['vendor__organization_id']),
+                actor=SYSTEM,
             )
+
+    # Documents that entered the 30 or 90 day warning window today change the score
+    entering_window = set(
+        Document.objects.filter(
+            status__in=EXPIRABLE_STATUSES,
+            expiry_date__in=[today + timedelta(days=29), today + timedelta(days=89)],
+        ).values_list('vendor_id', flat=True)
+    )
 
     recalculated = 0
     calculator = RiskCalculator()
-    for vendor in Vendor.objects.filter(id__in=affected_vendor_ids).select_related('industry'):
+    for vendor in Vendor.objects.filter(
+        id__in=affected_vendor_ids | entering_window,
+    ).select_related('industry'):
         try:
             calculator.calculate(vendor)
             recalculated += 1
@@ -67,7 +81,8 @@ def expire_overdue_documents(batch_size=EXPIRY_BATCH_SIZE):
             logger.exception("expire_overdue_documents: risk recalculation failed for vendor %s", vendor.id)
 
     logger.info(
-        "expire_overdue_documents: expired=%d vendors_recalculated=%d", expired, recalculated,
+        "expire_overdue_documents: expired=%d vendors_recalculated=%d entering_window=%d",
+        expired, recalculated, len(entering_window),
     )
     return {'expired': expired, 'vendors_recalculated': recalculated}
 
@@ -138,11 +153,13 @@ def send_document_expiry_reminders():
             entity_type='vendor',
             entity_id=vendor.id,
             details={
+                'vendor_id': str(vendor.id),
                 'document_ids': [str(r.document_id) for r in reminders],
                 'recipient': recipient,
                 'window_days': window_days,
             },
             organization=_organization(organizations, vendor.organization_id),
+            actor=SYSTEM,
         )
 
     logger.info(

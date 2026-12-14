@@ -401,18 +401,18 @@ class TestDocumentValidationViewSet:
         assert res.status_code == 403
         assert "secret prompt" not in str(res.content)
 
-    def test_admin_can_read_audit_logs(self, admin_client, completed_validation):
-        assert admin_client.get(validation_logs_url(completed_validation.id)).status_code == 200
+    def test_admin_cannot_read_audit_logs(self, admin_client, completed_validation):
+        assert admin_client.get(validation_logs_url(completed_validation.id)).status_code == 403
 
-    def test_audit_logs_of_other_org_are_not_visible(self, admin_client, org_b_validations):
+    def test_audit_logs_of_other_org_are_not_visible(self, officer_client, org_b_validations):
         other = DocumentValidation.objects.get(document__vendor__organization=org_b_validations, status="processing")
-        assert admin_client.get(validation_logs_url(other.id)).status_code == 404
+        assert officer_client.get(validation_logs_url(other.id)).status_code == 404
 
-    def test_viewer_still_reads_validation_statistics(self, viewer_client, completed_validation):
-        assert viewer_client.get("/api/ai-validation/validations/statistics/").status_code == 200
+    def test_viewer_cannot_read_validation_statistics(self, viewer_client, completed_validation):
+        assert viewer_client.get("/api/ai-validation/validations/statistics/").status_code == 403
 
-    def test_viewer_still_reads_dashboard_stats(self, viewer_client, risk_profile):
-        assert viewer_client.get("/api/ai-validation/risk-profiles/dashboard_stats/").status_code == 200
+    def test_viewer_cannot_read_dashboard_stats(self, viewer_client, risk_profile):
+        assert viewer_client.get("/api/ai-validation/risk-profiles/dashboard_stats/").status_code == 403
 
     def test_audit_logs_endpoint(self, officer_client, completed_validation):
         AIAuditLog.objects.create(
@@ -474,7 +474,7 @@ class TestValidationOrchestrator:
         MockPrep.return_value.process.return_value = (True, "base64img", None)
         MockRel.return_value.classify.return_value = (True, {
             "is_relevant": True,
-            "document_type": "Carbon Credit Certificate",
+            "document_type": "Emission Report",
             "confidence": 95.0,
             "indicators": ["CO2 value in tonnes", "ISO 14064 logo", "cert number present"],
         }, None)
@@ -1040,16 +1040,16 @@ class TestAIMonitoringView:
         ))
         assert total == DocumentValidation.objects.count()
 
-    def test_rejected_review_counts_as_invalid_only(self, admin_client, flagged_validation, review_item):
-        res = admin_client.post(review_resolve_url(review_item.id), {"decision": "rejected"}, format="json")
+    def test_rejected_review_counts_as_invalid_only(self, admin_client, officer_client, flagged_validation, review_item):
+        res = officer_client.post(review_resolve_url(review_item.id), {"decision": "rejected", "notes": "Checked"}, format="json")
         assert res.status_code == 200
         metrics = admin_client.get(MONITORING_URL).data["metrics"]
         assert metrics["validations_invalid"] == 1
         assert metrics["validations_review"] == 0
         assert metrics["validations_valid"] == 0
 
-    def test_approved_review_counts_as_valid_only(self, admin_client, flagged_validation, review_item):
-        admin_client.post(review_resolve_url(review_item.id), {"decision": "approved"}, format="json")
+    def test_approved_review_counts_as_valid_only(self, admin_client, officer_client, flagged_validation, review_item):
+        officer_client.post(review_resolve_url(review_item.id), {"decision": "approved", "notes": "Checked"}, format="json")
         metrics = admin_client.get(MONITORING_URL).data["metrics"]
         assert metrics["validations_valid"] == 1
         assert metrics["validations_review"] == 0
@@ -1360,19 +1360,20 @@ class TestManualReviewQueueViewSet:
     def test_viewer_cannot_retrieve_review(self, viewer_client, review_item):
         assert viewer_client.get(f"{REVIEW_URL}{review_item.id}/").status_code == 403
 
-    def test_admin_and_officer_can_retrieve_review(self, admin_client, officer_client, review_item):
-        assert admin_client.get(f"{REVIEW_URL}{review_item.id}/").status_code == 200
+    def test_only_officer_can_retrieve_review(self, admin_client, officer_client, review_item):
+        assert admin_client.get(REVIEW_URL).status_code == 403
+        assert admin_client.get(f"{REVIEW_URL}{review_item.id}/").status_code == 403
         assert officer_client.get(f"{REVIEW_URL}{review_item.id}/").status_code == 200
 
-    def test_admin_list_excludes_other_org_reviews(self, admin_client, review_item, org_b_validations):
-        res = admin_client.get(REVIEW_URL)
+    def test_officer_list_excludes_other_org_reviews(self, officer_client, review_item, org_b_validations):
+        res = officer_client.get(REVIEW_URL)
         assert res.status_code == 200
         results = res.data.get("results", res.data)
         assert [str(r["id"]) for r in results] == [str(review_item.id)]
 
-    def test_other_org_review_is_not_retrievable(self, admin_client, org_b_validations):
+    def test_other_org_review_is_not_retrievable(self, officer_client, org_b_validations):
         other = ManualReviewQueue.objects.get(reason="B only")
-        assert admin_client.get(f"{REVIEW_URL}{other.id}/").status_code == 404
+        assert officer_client.get(f"{REVIEW_URL}{other.id}/").status_code == 404
 
     def test_response_includes_validation_data(self, officer_client, review_item):
         res = officer_client.get(REVIEW_URL)
@@ -1432,7 +1433,7 @@ class TestManualReviewQueueViewSet:
         original_status = doc.status
         viewer_client.post(
             review_resolve_url(review_item.id),
-            {"decision": "approved"},
+            {"decision": "approved", "notes": "Checked"},
             format="json",
         )
         doc.refresh_from_db()
@@ -1442,7 +1443,7 @@ class TestManualReviewQueueViewSet:
         doc = review_item.document_validation.document
         officer_client.post(
             review_resolve_url(review_item.id),
-            {"decision": "approved"},
+            {"decision": "approved", "notes": "Checked"},
             format="json",
         )
         doc.refresh_from_db()
@@ -1473,7 +1474,7 @@ class TestManualReviewQueueViewSet:
     def test_resolve_sets_resolved_at_timestamp(self, officer_client, review_item):
         officer_client.post(
             review_resolve_url(review_item.id),
-            {"decision": "approved"},
+            {"decision": "approved", "notes": "Checked"},
             format="json",
         )
         review_item.refresh_from_db()
@@ -1482,7 +1483,7 @@ class TestManualReviewQueueViewSet:
     def test_resolve_assigns_reviewer(self, officer_client, review_item, officer_user):
         officer_client.post(
             review_resolve_url(review_item.id),
-            {"decision": "approved"},
+            {"decision": "approved", "notes": "Checked"},
             format="json",
         )
         review_item.refresh_from_db()

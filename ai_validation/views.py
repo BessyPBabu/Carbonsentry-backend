@@ -1,15 +1,20 @@
 import logging
+from datetime import date
+from functools import partial
 
 from django.conf import settings
-from django.db.models import Avg, F, Q
+from django.db import transaction
+from django.db.models import Avg, Exists, F, OuterRef, Q
 from django.http import Http404
 from django.utils import timezone
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from accounts.permissions import IsAdmin, IsAdminOrOfficer
+from accounts.permissions import IsAdmin, IsOfficer, IsViewerReadOnly
+from .constants import MAX_VENDOR_REASON_LENGTH, REVIEWER_REASON_PREFIX
 from .models import DocumentValidation, VendorRiskProfile, ManualReviewQueue, AIAuditLog, IndustryEmissionThreshold
 from .serializers import (
     DocumentValidationSerializer,
@@ -18,19 +23,54 @@ from .serializers import (
     AIAuditLogSerializer,
     IndustryEmissionThresholdSerializer,
 )
+from .services.risk_calculator import expired_documents_q
 from .tasks import validate_document_async
+from audit_logs.context import SYSTEM
+from audit_logs.services import _get_ip, log_action
 
 logger = logging.getLogger(__name__)
 
 
+def _queue_changes_requested_email(document_id, actor_id):
+    """Best effort: the review decision stands even if the email cannot be queued."""
+    from vendors.services.email_tasks import send_changes_requested_email_task
+
+    try:
+        send_changes_requested_email_task.delay(str(document_id), str(actor_id))
+    except Exception as exc:
+        # Only the class name: SMTP error text can carry the vendor's address
+        logger.error(
+            "resolve: changes-requested email failed doc=%s error=%s",
+            document_id, type(exc).__name__,
+        )
+
+
+def _lock_open_review(review):
+    """Re-read the review under lock; None once it is resolved or superseded."""
+    from vendors.models import Document
+
+    # Document first, the same order the upload and the validation worker use
+    Document.objects.select_for_update().filter(
+        pk=review.document_validation.document_id
+    ).first()
+    locked = ManualReviewQueue.objects.select_for_update().get(pk=review.pk)
+    return None if locked.status == "resolved" else locked
+
+
+def _already_resolved():
+    return Response(
+        {"error": "This review has already been resolved"}, status=status.HTTP_409_CONFLICT,
+    )
+
+
 class DocumentValidationViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = DocumentValidationSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsViewerReadOnly]
 
     def get_permissions(self):
-        if self.action in ("trigger_validation", "audit_logs"):
-            return [IsAuthenticated(), IsAdminOrOfficer()]
-        return [IsAuthenticated()]
+        if self.action in ("trigger_validation", "audit_logs", "statistics", "recent"):
+            return [IsAuthenticated(), IsOfficer()]
+        return [IsAuthenticated(), IsViewerReadOnly()]
 
     def get_queryset(self):
         try:
@@ -84,7 +124,11 @@ class DocumentValidationViewSet(viewsets.ReadOnlyModelViewSet):
             return Response({"error": "Validation already in progress"}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
-            task = validate_document_async.delay(str(document_id))
+            task = validate_document_async.delay(
+                str(document_id),
+                triggered_by=str(request.user.id),
+                client_ip=_get_ip(request),
+            )
         except Exception:
             logger.exception("trigger_validation: failed to queue task for document %s", document_id)
             return Response({"error": "Failed to start validation"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -132,14 +176,31 @@ class DocumentValidationViewSet(viewsets.ReadOnlyModelViewSet):
             return Response({"error": "Failed to fetch recent validations"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
+class RiskProfilePagination(PageNumberPagination):
+    page_size = 10
+    page_size_query_param = "page_size"
+    max_page_size = 200
+
+    def paginate_queryset(self, queryset, request, view=None):
+        average = queryset.aggregate(avg=Avg("risk_score"))["avg"]
+        self.average_risk_score = None if average is None else round(float(average), 2)
+        return super().paginate_queryset(queryset, request, view)
+
+    def get_paginated_response(self, data):
+        response = super().get_paginated_response(data)
+        response.data["average_risk_score"] = self.average_risk_score
+        return response
+
+
 class VendorRiskProfileViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = VendorRiskProfileSerializer
-    permission_classes = [IsAuthenticated]
+    pagination_class = RiskProfilePagination
+    permission_classes = [IsAuthenticated, IsViewerReadOnly]
 
     def get_permissions(self):
-        if self.action == "recalculate":
-            return [IsAuthenticated(), IsAdminOrOfficer()]
-        return [IsAuthenticated()]
+        if self.action in ("recalculate", "dashboard_stats", "high_risk"):
+            return [IsAuthenticated(), IsOfficer()]
+        return [IsAuthenticated(), IsViewerReadOnly()]
 
     def get_queryset(self):
         try:
@@ -150,13 +211,21 @@ class VendorRiskProfileViewSet(viewsets.ReadOnlyModelViewSet):
                 organization=self.request.user.organization
             ).select_related("vendor", "vendor__industry")
 
+            from vendors.models import Document
+            qs = qs.annotate(has_expired_documents=Exists(
+                Document.objects.filter(
+                    expired_documents_q(timezone.localdate()), vendor_id=OuterRef("vendor_id"),
+                )
+            ))
+
             if risk_level := self.request.query_params.get("risk_level"):
-                qs = qs.filter(risk_level=risk_level)
+                levels = [v.strip() for v in risk_level.split(",") if v.strip()]
+                qs = qs.filter(risk_level__in=levels)
 
             if vendor_id := self.request.query_params.get("vendor"):
                 qs = qs.filter(vendor_id=vendor_id)
 
-            return qs.order_by(F("risk_score").desc(nulls_last=True))
+            return qs.order_by(F("risk_score").desc(nulls_last=True), "vendor__name", "id")
 
         except Exception:
             logger.exception("get_queryset: error for user %s", self.request.user.id)
@@ -195,20 +264,22 @@ class VendorRiskProfileViewSet(viewsets.ReadOnlyModelViewSet):
         try:
             profile = self.get_object()
             from ai_validation.services.risk_calculator import RiskCalculator
-            updated = RiskCalculator().calculate(profile.vendor)
+            updated = RiskCalculator().calculate(profile.vendor, actor=request.user)
             logger.info("recalculate: done for vendor %s new_level=%s", profile.vendor.id, updated.risk_level)
             return Response(self.get_serializer(updated).data)
+        except Http404:
+            raise
         except Exception:
             logger.exception("recalculate: error for profile %s", pk)
             return Response({"error": "Failed to recalculate risk"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
-class ManualReviewQueueViewSet(viewsets.ModelViewSet):
+class ManualReviewQueueViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = ManualReviewQueueSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsOfficer]
 
     def get_permissions(self):
-        return [IsAuthenticated(), IsAdminOrOfficer()]
+        return [IsAuthenticated(), IsOfficer()]
 
     def get_queryset(self):
         try:
@@ -227,7 +298,8 @@ class ManualReviewQueueViewSet(viewsets.ModelViewSet):
             )
 
             if s := self.request.query_params.get("status"):
-                qs = qs.filter(status=s)
+                statuses = [v.strip() for v in s.split(",") if v.strip()]
+                qs = qs.filter(status__in=statuses)
 
             if p := self.request.query_params.get("priority"):
                 qs = qs.filter(priority=p)
@@ -254,10 +326,16 @@ class ManualReviewQueueViewSet(viewsets.ModelViewSet):
     def assign(self, request, pk=None):
         try:
             review = self.get_object()
-            review.assigned_to = request.user
-            review.status = "in_progress"
-            review.save(update_fields=["assigned_to", "status"])
+            with transaction.atomic():
+                review = _lock_open_review(review)
+                if review is None:
+                    return _already_resolved()
+                review.assigned_to = request.user
+                review.status = "in_progress"
+                review.save(update_fields=["assigned_to", "status"])
             return Response(self.get_serializer(review).data)
+        except Http404:
+            raise
         except Exception:
             logger.exception("assign: error for review %s", pk)
             return Response({"error": "Failed to assign review"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -276,21 +354,89 @@ class ManualReviewQueueViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        notes = notes.strip() if isinstance(notes, str) else ""
+        if not notes and decision != "needs_changes":
+            return Response(
+                {"error": "A comment in notes is required to approve or reject"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        vendor_reason = request.data.get("vendor_reason")
+        if vendor_reason is not None and not isinstance(vendor_reason, str):
+            return Response(
+                {"error": "vendor_reason must be a string"}, status=status.HTTP_400_BAD_REQUEST,
+            )
+        vendor_reason = (vendor_reason or "").strip()
+        if len(vendor_reason) > MAX_VENDOR_REASON_LENGTH:
+            return Response(
+                {"error": f"vendor_reason must be {MAX_VENDOR_REASON_LENGTH} characters or fewer"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         try:
             review = self.get_object()
-            review.resolution_decision = decision
-            review.reviewer_notes = notes
-            review.status = "resolved"
-            review.assigned_to = request.user
-            review.resolved_at = timezone.now()
-            review.save()
+            with transaction.atomic():
+                review = _lock_open_review(review)
+                if review is None:
+                    return _already_resolved()
+                review.resolution_decision = decision
+                review.reviewer_notes = notes
+                review.assigned_to = request.user
+                if decision == "needs_changes":
+                    review.status = "in_progress"
+                else:
+                    review.status = "resolved"
+                    review.resolved_at = timezone.now()
+                review.save()
 
-            doc = review.document_validation.document
-            if decision == "approved":
-                doc.status = "valid"
-            elif decision == "rejected":
-                doc.status = "invalid"
-            doc.save(update_fields=["status"])
+                doc = review.document_validation.document
+                if decision == "approved":
+                    was_expired = doc.status == "expired"
+                    expired = doc.expiry_date and doc.expiry_date < date.today()
+                    doc.status = "expired" if expired else "valid"
+                    doc.save(update_fields=["status"])
+                    if expired and not was_expired:
+                        log_action(
+                            action="document_expired",
+                            entity_type="Document",
+                            entity_id=str(doc.id),
+                            organization=request.user.organization,
+                            actor=SYSTEM,
+                            details={
+                                "vendor_id": str(doc.vendor_id),
+                                "expiry_date": str(doc.expiry_date),
+                            },
+                        )
+                elif decision == "rejected":
+                    doc.status = "invalid"
+                    doc.save(update_fields=["status"])
+                elif vendor_reason and doc.status == "valid":
+                    # The vendor can only re-upload a document that is not valid
+                    doc.status = "flagged"
+                    doc.save(update_fields=["status"])
+
+                validation = review.document_validation
+                reason = None
+                if vendor_reason and decision != "approved":
+                    # ';' separates reason codes
+                    reason = REVIEWER_REASON_PREFIX + vendor_reason.replace(";", ",")
+                elif decision != "needs_changes":
+                    # Withdraw the text an earlier needs_changes showed the vendor
+                    if validation.flagged_reason.startswith(REVIEWER_REASON_PREFIX):
+                        reason = review.reason
+                if reason is not None:
+                    validation.flagged_reason = reason
+                    validation.updated_at = timezone.now()
+                    # update() skips post_save, which would log validation_completed again
+                    DocumentValidation.objects.filter(pk=validation.pk).update(
+                        flagged_reason=reason, updated_at=validation.updated_at,
+                    )
+
+                # Without a reason there is nothing the vendor can re-upload
+                if decision == "needs_changes" and vendor_reason:
+                    transaction.on_commit(
+                        partial(_queue_changes_requested_email, doc.id, request.user.id)
+                    )
 
             try:
                 from ai_validation.services.risk_calculator import RiskCalculator
@@ -306,6 +452,8 @@ class ManualReviewQueueViewSet(viewsets.ModelViewSet):
             )
             return Response(self.get_serializer(review).data)
 
+        except Http404:
+            raise
         except Exception:
             logger.exception("resolve: error for review %s", pk)
             return Response({"error": "Failed to resolve review"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -338,7 +486,9 @@ class AIMonitoringView(APIView):
             completed = qs.filter(status="completed")
             settled = completed.exclude(invalid_q)
             review = settled.filter(requires_manual_review=True).exclude(document__status="valid")
-            valid = settled.filter(Q(requires_manual_review=False) | Q(document__status="valid"))
+            valid = settled.filter(
+                Q(requires_manual_review=False) | Q(document__status="valid")
+            ).exclude(document__status="expired")
             avg_conf = (
                 qs.filter(overall_confidence__isnull=False)
                 .aggregate(avg=Avg("overall_confidence"))["avg"]
@@ -369,12 +519,16 @@ class AIMonitoringView(APIView):
 
 
 class IndustryEmissionThresholdListView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsViewerReadOnly]
 
     def get(self, request):
         try:
             thresholds = (
                 IndustryEmissionThreshold.objects
+                .filter(
+                    Q(industry__organization__isnull=True)
+                    | Q(industry__organization=request.user.organization)
+                )
                 .select_related('industry')
                 .order_by('industry__name')
             )

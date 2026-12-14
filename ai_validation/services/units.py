@@ -12,7 +12,11 @@ _TONNES_ALIASES = frozenset({
 _KG_ALIASES = frozenset({
     'kg', 'kgs', 'kilogram', 'kilograms', 'kgco2', 'kgco2e',
 })
-_GAS_SUFFIXES = ('co2e', 'co2')
+_KILOTONNE_ALIASES = frozenset({
+    'kt', 'kiloton', 'kilotons', 'kilotonne', 'kilotonnes', 'ktonne', 'ktonnes',
+})
+# "tCO2-eq", "tonnes of CO2", "kg CO2 equivalent"
+_GAS_SUFFIX = re.compile(r'(of)?co2(equivalents?|equiv|eq|e)?$')
 _TONNES_UNITS = frozenset({'tonnes', 'metric_tons'})
 
 
@@ -26,14 +30,13 @@ def normalize_co2_unit(unit):
         return ''
 
     key = _compact(unit)
-    candidates = [key] + [
-        key[:-len(s)] for s in _GAS_SUFFIXES if key.endswith(s) and len(key) > len(s)
-    ]
-    for candidate in candidates:
+    for candidate in (key, _GAS_SUFFIX.sub('', key)):
         if candidate in _TONNES_ALIASES:
             return 'tonnes'
         if candidate in _KG_ALIASES:
             return 'kg'
+        if candidate in _KILOTONNE_ALIASES:
+            return 'kilotonnes'
 
     logger.warning("normalize_co2_unit: unrecognised CO2 unit %r, leaving blank", unit)
     return ''
@@ -44,6 +47,8 @@ def to_tonnes(value, unit):
         return None
     if unit == 'kg':
         return Decimal(value) / Decimal('1000')
+    if unit == 'kilotonnes':
+        return Decimal(value) * Decimal('1000')
     if unit in _TONNES_UNITS:
         return Decimal(value)
     return None
