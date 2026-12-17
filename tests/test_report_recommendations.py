@@ -7,6 +7,7 @@ from reports.models import Report
 from reports.schema import VendorComplianceReport, resolve_recommendations
 from reports.serializers import ReportSerializer
 from reports.services import PDFExporter
+from tests.pdf_text import flowable_texts
 from vendors.models import Industry, Vendor
 
 
@@ -50,7 +51,7 @@ class TestEngineRecommendations:
 
 
 def _texts(elements):
-    return [e.text for e in elements if hasattr(e, "text")]
+    return flowable_texts(elements)
 
 
 def _report(org, user, vendor, data, status="generated"):

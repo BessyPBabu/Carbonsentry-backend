@@ -362,13 +362,54 @@ class ReportGenerator:
         }
 
 
+
+
 # ── PDF Exporter ──
 
-class PDFExporter:
+def _humanize(value, default="—"):
+    """'non_compliant' -> 'Non Compliant'; keeps the em dash for empty values."""
+    if value is None or value == "":
+        return default
+    return str(value).replace('_', ' ').strip().title()
 
-    BRAND_GREEN = (26 / 255, 143 / 255, 112 / 255)
-    LIGHT_GRAY  = (0.95, 0.95, 0.95)
-    MID_GRAY    = (0.6, 0.6, 0.6)
+
+class PDFExporter:
+    """Renders a Report as an A4 PDF.
+
+    Every table cell is a wrapping Paragraph inside fixed column widths, so long
+    text grows the row instead of running into the next column. Section headings
+    stay with the content that follows them, table header rows repeat on each
+    page, and each page carries the same header band and a "Page X of Y" footer.
+    """
+
+    # Palette
+    C_BRAND      = '#1A8F70'
+    C_BRAND_TINT = '#E8F4F0'
+    C_TEXT       = '#1F2933'
+    C_MUTED      = '#616E7C'
+    C_RULE       = '#D9DEE3'
+    C_ZEBRA      = '#F6F8F9'
+    C_LABEL_BG   = '#F1F4F6'
+
+    STATUS_COLORS = {
+        'critical': '#B42318', 'high': '#C4320A', 'non compliant': '#B42318',
+        'not met': '#B42318', 'expired': '#B42318', 'invalid': '#B42318',
+        'flagged': '#B54708', 'medium': '#B54708', 'pending': '#B54708',
+        'at risk': '#B54708', 'yes': '#B42318',
+        'low': '#027A48', 'compliant': '#027A48', 'met': '#027A48', 'valid': '#027A48',
+        'approved': '#027A48', 'no': '#027A48',
+    }
+
+    PAGE_MARGIN_X = 18   # mm
+    PAGE_TOP      = 28   # mm, leaves room for the header band
+    PAGE_BOTTOM   = 22   # mm, leaves room for the footer
+
+    def __init__(self):
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.units import mm
+
+        self._frame_width = A4[0] - 2 * self.PAGE_MARGIN_X * mm
+        self._init_styles()
 
     def export(self, report):
         logger.info("PDFExporter: building report=%s type=%s", report.id, report.report_type)
@@ -382,66 +423,209 @@ class PDFExporter:
         buffer = io.BytesIO()
         doc    = SimpleDocTemplate(
             buffer, pagesize=A4,
-            leftMargin=20*mm, rightMargin=20*mm,
-            topMargin=20*mm, bottomMargin=20*mm,
+            leftMargin=self.PAGE_MARGIN_X*mm, rightMargin=self.PAGE_MARGIN_X*mm,
+            topMargin=self.PAGE_TOP*mm, bottomMargin=self.PAGE_BOTTOM*mm,
+            title=report.title, author="CarbonSentry",
+            subject=self._report_type_label(report.report_type),
         )
-
-        story  = self._build_cover(report) + self._build_body(report)
-        doc.build(story, onFirstPage=self._draw_header_footer, onLaterPages=self._draw_header_footer)
+        story = self._build_cover(report) + self._build_body(report)
+        doc.build(story, canvasmaker=self._canvas_maker(report))
 
         pdf_bytes = buffer.getvalue()
         buffer.close()
         logger.info("PDFExporter: done report=%s size=%d bytes", report.id, len(pdf_bytes))
         return pdf_bytes
 
-    def _cover_period(self, report, style):
+    # ── Styles ──
+
+    def _init_styles(self):
+        from reportlab.lib import colors
+        from reportlab.lib.enums import TA_RIGHT
+        from reportlab.lib.styles import ParagraphStyle
+
+        text, muted, brand = (colors.HexColor(c) for c in (self.C_TEXT, self.C_MUTED, self.C_BRAND))
+        base = ParagraphStyle('Base', fontName='Helvetica', fontSize=9.5, leading=13, textColor=text)
+        self.styles = {
+            'title':     ParagraphStyle('Title', parent=base, fontName='Helvetica-Bold',
+                                        fontSize=20, leading=25, spaceAfter=2),
+            'subtitle':  ParagraphStyle('Subtitle', parent=base, fontSize=11, leading=15,
+                                        textColor=brand, spaceAfter=10),
+            'section':   ParagraphStyle('Section', parent=base, fontName='Helvetica-Bold',
+                                        fontSize=12, leading=15, textColor=brand),
+            'subsection': ParagraphStyle('Subsection', parent=base, fontName='Helvetica-Bold',
+                                         fontSize=10, leading=13, spaceBefore=4, spaceAfter=4),
+            'label':     ParagraphStyle('Label', parent=base, fontName='Helvetica-Bold',
+                                        fontSize=9, leading=12, textColor=muted),
+            'cell':      ParagraphStyle('Cell', parent=base, fontSize=8.5, leading=11),
+            'cell_r':    ParagraphStyle('CellR', parent=base, fontSize=8.5, leading=11, alignment=TA_RIGHT),
+            'head':      ParagraphStyle('Head', parent=base, fontName='Helvetica-Bold', fontSize=8.5,
+                                        leading=11, textColor=colors.white),
+            'head_r':    ParagraphStyle('HeadR', parent=base, fontName='Helvetica-Bold', fontSize=8.5,
+                                        leading=11, textColor=colors.white, alignment=TA_RIGHT),
+            'value':     ParagraphStyle('Value', parent=base, fontSize=9.5, leading=13),
+            # Hanging indent: wrapped lines line up under the text, not the bullet
+            'bullet':    ParagraphStyle('Bullet', parent=base, leftIndent=14, firstLineIndent=-8,
+                                        spaceAfter=3),
+            'kpi_value': ParagraphStyle('KpiValue', parent=base, fontName='Helvetica-Bold',
+                                        fontSize=13, leading=17, textColor=brand),
+            'kpi_label': ParagraphStyle('KpiLabel', parent=base, fontSize=8, leading=10, textColor=muted),
+            'approved':  ParagraphStyle('Approved', parent=base, fontName='Helvetica-Bold',
+                                        textColor=colors.HexColor('#027A48')),
+        }
+
+    def _p(self, value, style='cell', colored=False):
+        """Escaped, wrapping paragraph. colored=True tints known status words."""
         from reportlab.platypus import Paragraph
 
+        text = _xml_escape(_text(value))
+        if colored:
+            color = self.STATUS_COLORS.get(str(value).strip().lower().replace('_', ' '))
+            if color:
+                text = f'<font color="{color}"><b>{text}</b></font>'
+        return Paragraph(text, self.styles[style])
+
+    # ── Page decoration (header band, footer, Page X of Y) ──
+
+    def _canvas_maker(self, report):
+        from reportlab.pdfgen.canvas import Canvas
+
+        exporter = self
+        org_name = getattr(report.organization, 'name', '') or ''
+        type_label = self._report_type_label(report.report_type)
+        generated = report.generated_at.strftime("%d %b %Y") if report.generated_at else ''
+
+        class NumberedCanvas(Canvas):
+            """Buffers pages so the footer can print the total page count."""
+
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._saved_pages = []
+
+            def showPage(self):
+                self._saved_pages.append(dict(self.__dict__))
+                self._startPage()
+
+            def save(self):
+                total = len(self._saved_pages)
+                for state in self._saved_pages:
+                    self.__dict__.update(state)
+                    exporter._draw_page_decor(self, total, org_name, type_label, generated)
+                    super().showPage()
+                super().save()
+
+        return NumberedCanvas
+
+    def _draw_page_decor(self, canvas, total_pages, org_name, type_label, generated):
+        from reportlab.lib import colors
+        from reportlab.lib.units import mm
+
+        width, height = canvas._pagesize
+        left, right = self.PAGE_MARGIN_X*mm, width - self.PAGE_MARGIN_X*mm
+
+        canvas.saveState()
+
+        # Header: brand bar, wordmark, report type
+        canvas.setFillColor(colors.HexColor(self.C_BRAND))
+        canvas.rect(0, height - 4*mm, width, 4*mm, stroke=0, fill=1)
+        canvas.setFont('Helvetica-Bold', 11)
+        canvas.drawString(left, height - 13*mm, "CarbonSentry")
+        canvas.setFont('Helvetica', 8.5)
+        canvas.setFillColor(colors.HexColor(self.C_MUTED))
+        canvas.drawRightString(right, height - 13*mm, self._fit(canvas, type_label, 'Helvetica', 8.5, 110*mm))
+        canvas.setStrokeColor(colors.HexColor(self.C_RULE))
+        canvas.setLineWidth(0.6)
+        canvas.line(left, height - 16*mm, right, height - 16*mm)
+
+        # Footer: rule, organisation on the left, generated date and page count on the right
+        canvas.line(left, 15*mm, right, 15*mm)
+        canvas.setFont('Helvetica', 7.5)
+        footer_right = f"Page {canvas.getPageNumber()} of {total_pages}"
+        if generated:
+            footer_right = f"Generated {generated}   |   {footer_right}"
+        canvas.drawRightString(right, 10*mm, footer_right)
+        footer_left = f"{org_name} · Confidential" if org_name else "Confidential"
+        room = (right - left) - canvas.stringWidth(footer_right, 'Helvetica', 7.5) - 8*mm
+        canvas.drawString(left, 10*mm, self._fit(canvas, footer_left, 'Helvetica', 7.5, room))
+
+        canvas.restoreState()
+
+    @staticmethod
+    def _fit(canvas, text, font, size, max_width):
+        """Truncate text with an ellipsis so header/footer strings never collide."""
+        if canvas.stringWidth(text, font, size) <= max_width:
+            return text
+        while text and canvas.stringWidth(text + '…', font, size) > max_width:
+            text = text[:-1]
+        return text.rstrip() + '…'
+
+    # ── Cover block ──
+
+    def _cover_period(self, report):
         if not (report.date_from or report.date_to):
-            return []
-        start = report.date_from.strftime("%d %b %Y") if report.date_from else "start"
+            return "All time"
+        start = report.date_from.strftime("%d %b %Y") if report.date_from else "Start"
         end = (report.date_to or report.generated_at).strftime("%d %b %Y")
-        return [Paragraph(_xml_escape(f"Period: {start} to {end}"), style)]
+        return f"{start} to {end}"
 
     def _build_cover(self, report):
-        from reportlab.platypus import Paragraph, Spacer, HRFlowable
-        from reportlab.lib.styles import ParagraphStyle
+        from reportlab.platypus import Paragraph, Spacer, Table, TableStyle
+        from reportlab.lib import colors
         from reportlab.lib.units import mm
-        from reportlab.lib.enums import TA_CENTER
-
-        title_style = ParagraphStyle('CT', fontSize=24, fontName='Helvetica-Bold',
-                                     textColor=self._rl_color(self.BRAND_GREEN), alignment=TA_CENTER, spaceAfter=6)
-        sub_style   = ParagraphStyle('CS', fontSize=11, fontName='Helvetica',
-                                     textColor=self._rl_color(self.MID_GRAY), alignment=TA_CENTER, spaceAfter=4)
 
         generated_str = report.generated_at.strftime("%d %b %Y, %H:%M") if report.generated_at else '—'
         if report.generated_by:
             generated_by = report.generated_by.full_name or report.generated_by.email
         else:
             generated_by = '—'
+        vendor_name = report.vendor.name if report.vendor_id and report.vendor else None
+
+        meta = [
+            ("Organisation", getattr(report.organization, 'name', None)),
+            ("Report period", self._cover_period(report)),
+            ("Vendor", vendor_name) if vendor_name else ("Report status", report.get_status_display()),
+            ("Generated", f"{generated_by}, {generated_str}"),
+        ]
+        if vendor_name:
+            meta.append(("Report status", report.get_status_display()))
+
+        # Two label/value pairs per row
+        rows = []
+        for i in range(0, len(meta), 2):
+            row = []
+            for label, value in meta[i:i+2]:
+                row += [self._p(label, 'label'), self._p(value, 'cell')]
+            row += [''] * (4 - len(row))
+            rows.append(row)
+
+        w = self._frame_width
+        table = Table(rows, colWidths=[0.15*w, 0.35*w, 0.15*w, 0.35*w])
+        table.setStyle(TableStyle([
+            ('BACKGROUND',    (0, 0), (-1, -1), colors.HexColor(self.C_LABEL_BG)),
+            ('VALIGN',        (0, 0), (-1, -1), 'TOP'),
+            ('TOPPADDING',    (0, 0), (-1, -1), 5),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 5),
+            ('LEFTPADDING',   (0, 0), (-1, -1), 7),
+            ('RIGHTPADDING',  (0, 0), (-1, -1), 7),
+            ('LINEABOVE',     (0, 0), (-1, 0), 1.5, colors.HexColor(self.C_BRAND)),
+        ]))
 
         elements = [
-            Spacer(1, 30*mm),
-            Paragraph(_xml_escape(report.title), title_style),
-            Spacer(1, 4*mm),
-            Paragraph(_xml_escape(self._report_type_label(report.report_type)), sub_style),
-            Paragraph(_xml_escape(f"Generated by {generated_by} on {generated_str}"), sub_style),
-            *self._cover_period(report, sub_style),
-            Spacer(1, 6*mm),
-            HRFlowable(width='100%', thickness=1, color=self._rl_color(self.BRAND_GREEN)),
-            Spacer(1, 10*mm),
+            Paragraph(_xml_escape(report.title), self.styles['title']),
+            Paragraph(_xml_escape(self._report_type_label(report.report_type)), self.styles['subtitle']),
+            table,
         ]
 
         if report.status == 'approved' and report.approved_by:
             approved_str = report.approved_at.strftime("%d %b %Y") if report.approved_at else '—'
             approver     = report.approved_by.full_name or report.approved_by.email
-            ap_style     = ParagraphStyle('Ap', fontSize=10, fontName='Helvetica',
-                                          textColor=self._rl_color((0.1, 0.6, 0.3)), alignment=TA_CENTER)
-            elements.append(Paragraph(_xml_escape(f"Approved by {approver} on {approved_str}"), ap_style))
-            elements.append(Spacer(1, 6*mm))
+            elements += [
+                Spacer(1, 3*mm),
+                Paragraph(_xml_escape(f"Approved by {approver} on {approved_str}"), self.styles['approved']),
+            ]
 
+        elements.append(Spacer(1, 2*mm))
         return elements
-    
+
     def _build_body(self, report):
         builders = {
             'vendor_risk':              self._build_vendor_risk_body,
@@ -453,29 +637,41 @@ class PDFExporter:
         builder = builders.get(report.report_type)
         if not builder:
             return []
-        return builder(report.data)
+        return builder(report.data or {})
+
+    # ── Report bodies ──
 
     def _build_vendor_compliance_body(self, data):
         elements = []
         vendor = data.get('vendor', {})
+        em = data.get('scope_emissions', {})
+        ev = data.get('emission_verification', {})
+
+        elements += self._kpi_row([
+            ("Risk score",        _format_score(em.get('risk_score'))),
+            ("Risk level",        _humanize(vendor.get('risk_level'))),
+            ("Total emissions",   f"{em.get('total_co2_tonnes', 0):,.0f} tCO2e"),
+            ("Avg AI confidence", f"{ev.get('average_ai_confidence', 0):.1f}%"),
+        ])
 
         elements += self._section_heading("Vendor Overview")
         elements += self._kv_table([
-            ("Vendor",             _text(vendor.get('name'))),
-            ("Industry",           _text(vendor.get('industry'))),
-            ("Country",            _text(vendor.get('country'))),
-            ("Compliance Status",  _text(vendor.get('compliance_status')).upper()),
-            ("Risk Level",         _text(vendor.get('risk_level')).upper()),
+            ("Vendor",             vendor.get('name')),
+            ("Industry",           vendor.get('industry')),
+            ("Country",            vendor.get('country')),
+            ("Compliance Status",  _humanize(vendor.get('compliance_status'))),
+            ("Risk Level",         _humanize(vendor.get('risk_level'))),
         ])
 
         regs = data.get('regulatory_applicability', [])
         if regs:
             elements += self._section_heading("Regulatory Applicability")
-            headers = ["Regulation", "Requirement", "Deadline"]
-            rows    = [[r['regulation'], r['requirement'], r['deadline']] for r in regs]
-            elements += self._data_table(headers, rows)
+            elements += self._data_table(
+                ["Regulation", "Requirement", "Deadline"],
+                [[r.get('regulation'), r.get('requirement'), r.get('deadline')] for r in regs],
+                widths=[3, 6, 2],
+            )
 
-        ev = data.get('emission_verification', {})
         elements += self._section_heading("Document Verification Status")
         elements += self._kv_table([
             ("Total Documents",         str(ev.get('total_documents', 0))),
@@ -484,25 +680,27 @@ class PDFExporter:
             ("Invalid",                 str(ev.get('invalid_documents', 0))),
             ("Expired",                 str(ev.get('expired_documents', 0))),
             ("Avg AI Confidence",       f"{ev.get('average_ai_confidence', 0):.1f}%"),
-            ("Reasonable Assurance",    "MET" if ev.get('reasonable_assurance_met') else "NOT MET"),
+            ("Reasonable Assurance",    "Met" if ev.get('reasonable_assurance_met') else "Not met"),
         ])
 
         doc_details = ev.get('document_details', [])
         if doc_details:
             elements += self._section_heading("Document Detail")
-            headers = ["Document Type", "Status", "Confidence", "CO2", "Assurance"]
-            rows    = [
+            rows = [
                 [
-                    d.get('document_type', '—'),
-                    d.get('document_status', '—'),
-                    f"{d['confidence']:.1f}%" if d.get('confidence') is not None else '—',
+                    d.get('document_type'),
+                    _humanize(d.get('document_status')),
+                    f"{d['confidence']:.1f}%" if d.get('confidence') is not None else None,
                     f"{d['co2_extracted']:,.2f} {d.get('co2_unit') or 'unit unknown'}"
-                    if d.get('co2_extracted') is not None else '—',
+                    if d.get('co2_extracted') is not None else None,
                     "Met" if d.get('assurance_met') else "Not met",
                 ]
                 for d in doc_details
             ]
-            elements += self._data_table(headers, rows)
+            elements += self._data_table(
+                ["Document Type", "Status", "Confidence", "CO2", "Assurance"], rows,
+                widths=[3.2, 1.8, 1.5, 2.5, 1.5], right_align=(2, 3), colored=(1, 4),
+            )
             reviewer_reasons = [
                 f"{d.get('document_type', '—')}: {reason}"
                 for d in doc_details
@@ -511,21 +709,21 @@ class PDFExporter:
                 if reason.startswith(REVIEWER_REASON_PREFIX)
             ]
             if reviewer_reasons:
+                elements += self._subheading("Reviewer notes")
                 elements += self._bullet_list(reviewer_reasons)
 
-        em = data.get('scope_emissions', {})
         elements += self._section_heading("Emission Data")
         elements += self._kv_table([
             ("Total CO2 Emissions",  f"{em.get('total_co2_tonnes', 0):,.2f} tonnes CO2e"),
             ("Risk Score",           _format_score(em.get('risk_score'))),
             ("Exceeds Threshold",    "Yes" if em.get('exceeds_threshold') else "No"),
-        ])
+        ], colored_values=True)
 
         exposure = data.get('regulatory_risk_exposure', [])
         if exposure:
             elements += self._section_heading("Regulatory Risk & Financial Exposure")
             for e in exposure:
-                rows = [("Regulation", e.get('regulation', '—')), ("Status", e.get('status', '—'))]
+                rows = [("Status", _humanize(e.get('status')))]
                 if e.get('detail'):
                     rows.append(("Detail", e['detail']))
                 fe = e.get('financial_exposure') or {}
@@ -534,7 +732,8 @@ class PDFExporter:
                     rows.append(("Estimated CBAM Cost (INR)", f"INR {fe.get('inr', 0):,.2f}"))
                 elif fe.get('inr') is not None:
                     rows.append(("Max NGT Penalty", f"INR {fe['inr']:,.0f}"))
-                elements += self._kv_table(rows)
+                elements += self._subheading(_text(e.get('regulation')))
+                elements += self._kv_table(rows, colored_values=True)
 
         gaps = data.get('compliance_gap_analysis', [])
         if gaps:
@@ -555,12 +754,16 @@ class PDFExporter:
             ])
             strategies = roadmap.get('strategies', [])
             if strategies:
-                headers = ["Strategy", "Typical Reduction", "Timeframe", "Cost"]
-                rows = [
-                    [s['strategy'], f"{s['typical_reduction_pct']}%", s['timeframe'], s['cost_level']]
-                    for s in strategies
-                ]
-                elements += self._data_table(headers, rows)
+                elements += self._subheading("Reduction strategies")
+                elements += self._data_table(
+                    ["Strategy", "Typical Reduction", "Timeframe", "Cost"],
+                    [
+                        [s.get('strategy'), f"{s.get('typical_reduction_pct', 0)}%",
+                         s.get('timeframe'), _humanize(s.get('cost_level'))]
+                        for s in strategies
+                    ],
+                    widths=[5, 2, 2, 1.5], right_align=(1,),
+                )
 
         credit = data.get('carbon_credit_guidance')
         if credit:
@@ -577,43 +780,68 @@ class PDFExporter:
         if retention:
             elements += self._section_heading("Vendor Retention Recommendation")
             elements += self._kv_table([
-                ("Recommendation",   retention.get('recommendation', '—').replace('_', ' ').title()),
-                ("Reason",           retention.get('reason', '—')),
-                ("Confidence Level", retention.get('confidence_level', '—').title()),
-                ("Review Date",      retention.get('review_date', '—')),
+                ("Recommendation",   _humanize(retention.get('recommendation'))),
+                ("Reason",           retention.get('reason')),
+                ("Confidence Level", _humanize(retention.get('confidence_level'))),
+                ("Review Date",      retention.get('review_date')),
             ])
 
         actions = data.get('action_checklist')
         if actions:
             elements += self._section_heading("Action Checklist")
-            headers = ["#", "Action", "Owner", "Urgency"]
-            rows = [
-                [str(a['priority']), a['action'], a['owner'], a['urgency'].title()]
-                for a in actions
-            ]
-            elements += self._data_table(headers, rows)
+            elements += self._data_table(
+                ["#", "Action", "Owner", "Urgency"],
+                [
+                    [str(a.get('priority', '')), a.get('action'), a.get('owner'), _humanize(a.get('urgency'))]
+                    for a in actions
+                ],
+                widths=[0.6, 6, 2.5, 1.4], colored=(3,),
+            )
 
         return elements
 
     def _build_vendor_risk_body(self, data):
         elements = []
+        vendor = data.get('vendor', {})
+        risk = data.get('risk_summary', {})
+        em = data.get('emissions', {})
+        docs = data.get('documents', {})
+
+        elements += self._kpi_row([
+            ("Risk score",      _format_score(risk.get('overall_score'))),
+            ("Risk level",      _humanize(risk.get('risk_level'))),
+            ("Total CO2",       f"{em.get('total_co2', 0):,.0f} tCO2e"),
+            ("Documents",       str(docs.get('total', 0))),
+        ])
+
+        elements += self._section_heading("Vendor Overview")
+        elements += self._kv_table([
+            ("Vendor",             vendor.get('name')),
+            ("Industry",           vendor.get('industry')),
+            ("Country",            vendor.get('country')),
+            ("Compliance Status",  _humanize(vendor.get('compliance_status'))),
+        ])
+
         elements += self._section_heading("Risk Summary")
         elements += self._kv_table([
-            ("Overall Risk Score", _format_score(data.get('risk_summary', {}).get('overall_score'))),
-            ("Risk Level",         data.get('risk_summary', {}).get('risk_level', '—').upper()),
-            ("Compliance Status",  data.get('vendor', {}).get('compliance_status', '—')),
-        ])
-        factors = data.get('risk_summary', {}).get('factors', [])
+            ("Overall Risk Score", _format_score(risk.get('overall_score'))),
+            ("Risk Level",         _humanize(risk.get('risk_level'))),
+        ], colored_values=True)
+        factors = risk.get('factors', [])
         if factors:
-            elements += self._section_heading("Risk Factors")
-            elements += self._bullet_list([f"{f['name']} — {f['impact']}" for f in factors])
-        em = data.get('emissions', {})
+            elements += self._subheading("Risk factors")
+            elements += self._data_table(
+                ["Factor", "Impact"],
+                [[f.get('name'), f.get('impact')] for f in factors],
+                widths=[6, 3],
+            )
+
         elements += self._section_heading("Emissions Data")
         elements += self._kv_table([
             ("Total CO2",          f"{em.get('total_co2', 0):,.1f} {em.get('unit', 'tonnes')}"),
             ("Exceeds Threshold",  "Yes" if em.get('exceeds_threshold') else "No"),
-        ])
-        docs = data.get('documents', {})
+        ], colored_values=True)
+
         elements += self._section_heading("Document Status")
         elements += self._kv_table([
             ("Total", str(docs.get('total', 0))), ("Valid", str(docs.get('valid', 0))),
@@ -629,55 +857,99 @@ class PDFExporter:
     def _build_compliance_summary_body(self, data):
         elements = []
         s = data.get('summary', {})
+        elements += self._kpi_row([
+            ("Total vendors",        str(s.get('total_vendors', 0))),
+            ("Compliant",            str(s.get('compliant', 0))),
+            ("Non-compliant",        str(s.get('non_compliant', 0))),
+            ("High / critical risk", str(s.get('high_risk', 0))),
+        ])
         elements += self._section_heading("Organisation Summary")
         elements += self._kv_table([
             ("Total Vendors", str(s.get('total_vendors', 0))),
             ("Compliant",     str(s.get('compliant', 0))),
             ("Non-Compliant", str(s.get('non_compliant', 0))),
             ("Pending",       str(s.get('pending', 0))),
+            ("Expired",       str(s.get('expired', 0))),
             ("High / Critical Risk", str(s.get('high_risk', 0))),
         ])
         vendors = data.get('vendors', [])
         if vendors:
             elements += self._section_heading("Vendor Status")
             elements += self._data_table(
-                ["Vendor", "Industry", "Compliance", "Risk"],
-                [[v['name'], v.get('industry') or '—', v['compliance_status'], v['risk_level']] for v in vendors[:30]],
+                ["Vendor", "Industry", "Country", "Compliance", "Risk"],
+                [
+                    [v.get('name'), v.get('industry'), v.get('country'),
+                     _humanize(v.get('compliance_status')), _humanize(v.get('risk_level'))]
+                    for v in vendors[:30]
+                ],
+                widths=[3.5, 2.5, 1.8, 2, 1.4], colored=(3, 4),
             )
         return elements
 
     def _build_emissions_overview_body(self, data):
         elements = []
         s = data.get('summary', {})
+        unit = s.get('unit', 'tonnes CO2e')
+        elements += self._kpi_row([
+            ("Vendors with data", str(s.get('total_vendors_with_data', 0))),
+            ("Total emissions",   f"{s.get('total_emissions', 0):,.0f} tCO2e"),
+        ])
         elements += self._section_heading("Emissions Summary")
         elements += self._kv_table([
             ("Vendors with Data", str(s.get('total_vendors_with_data', 0))),
-            ("Total Emissions",   f"{s.get('total_emissions', 0):,.1f} {s.get('unit', 'tonnes CO2e')}"),
+            ("Total Emissions",   f"{s.get('total_emissions', 0):,.1f} {unit}"),
         ])
         top = data.get('vendor_emissions', [])
         if top:
             elements += self._section_heading("Top Emitters")
             elements += self._data_table(
-                ["Rank", "Vendor", "Industry", "CO2 (tonnes)", "Risk"],
-                [[str(i+1), v['vendor_name'], v.get('industry') or '—', f"{v['total_co2']:,.1f}", v['risk_level']] for i, v in enumerate(top[:15])],
+                ["Rank", "Vendor", "Industry", "CO2 (tonnes)", "Exceeds", "Risk"],
+                [
+                    [str(i + 1), v.get('vendor_name'), v.get('industry'),
+                     f"{v.get('total_co2', 0):,.1f}",
+                     "Yes" if v.get('exceeds_threshold') else "No",
+                     _humanize(v.get('risk_level'))]
+                    for i, v in enumerate(top[:15])
+                ],
+                widths=[0.8, 3.5, 2.5, 2, 1.2, 1.4], right_align=(0, 3), colored=(4, 5),
+            )
+        industries = data.get('by_industry', [])
+        if industries:
+            elements += self._section_heading("Emissions by Industry")
+            elements += self._data_table(
+                ["Industry", "Vendors", "CO2 (tonnes)"],
+                [
+                    [i.get('industry'), str(i.get('vendor_count', 0)), f"{i.get('total_co2', 0):,.1f}"]
+                    for i in industries
+                ],
+                widths=[5, 2, 3], right_align=(1, 2),
             )
         return elements
 
     def _build_document_audit_body(self, data):
         elements = []
         vs = data.get('validation_summary', {})
+        qm = data.get('quality_metrics', {})
+        elements += self._kpi_row([
+            ("Validations",        str(vs.get('total_validations', 0))),
+            ("Auto-approval rate", f"{vs.get('auto_approval_rate', 0)}%"),
+            ("Flagged for review", str(vs.get('flagged_for_review', 0))),
+            ("Avg confidence",     f"{qm.get('avg_overall_confidence', 0)}%"),
+        ])
         elements += self._section_heading("Validation Summary")
         elements += self._kv_table([
             ("Total Validations",    str(vs.get('total_validations', 0))),
             ("Completed",            str(vs.get('completed', 0))),
+            ("Failed",               str(vs.get('failed', 0))),
+            ("Processing",           str(vs.get('processing', 0))),
             ("Auto-Approved",        str(vs.get('auto_approved', 0))),
             ("Flagged for Review",   str(vs.get('flagged_for_review', 0))),
             ("Auto-Approval Rate",   f"{vs.get('auto_approval_rate', 0)}%"),
         ])
-        qm = data.get('quality_metrics', {})
         elements += self._section_heading("Quality Metrics")
         elements += self._kv_table([
             ("Avg Overall Confidence",  f"{qm.get('avg_overall_confidence', 0)}%"),
+            ("Avg Readability Score",   f"{qm.get('avg_readability_score', 0)}%"),
             ("Avg Relevance Score",     f"{qm.get('avg_relevance_score', 0)}%"),
             ("Avg Authenticity Score",  f"{qm.get('avg_authenticity_score', 0)}%"),
         ])
@@ -686,57 +958,128 @@ class PDFExporter:
             elements += self._section_heading("Per-Vendor Summary")
             elements += self._data_table(
                 ["Vendor", "Validations", "Flagged", "Avg Confidence"],
-                [[v['vendor_name'], str(v['total_validations']), str(v['flagged']), f"{v['avg_confidence']}%"] for v in vs2[:25]],
+                [
+                    [v.get('vendor_name'), str(v.get('total_validations', 0)),
+                     str(v.get('flagged', 0)), f"{v.get('avg_confidence', 0)}%"]
+                    for v in vs2[:25]
+                ],
+                widths=[4.5, 1.8, 1.5, 2], right_align=(1, 2, 3),
             )
         return elements
 
+    # ── Building blocks ──
+
     def _section_heading(self, text):
-        from reportlab.platypus import Paragraph, Spacer
-        from reportlab.lib.styles import ParagraphStyle
+        from reportlab.platypus import CondPageBreak, Paragraph, Table, TableStyle, Spacer
+        from reportlab.lib import colors
         from reportlab.lib.units import mm
-        style = ParagraphStyle('SH', fontSize=13, fontName='Helvetica-Bold',
-                               textColor=self._rl_color(self.BRAND_GREEN), spaceBefore=8*mm, spaceAfter=3*mm)
-        return [Paragraph(text, style)]
 
-    def _kv_table(self, rows):
+        heading = Table([[Paragraph(_xml_escape(text), self.styles['section'])]], colWidths=[self._frame_width])
+        heading.setStyle(TableStyle([
+            ('LINEBELOW',     (0, 0), (-1, -1), 0.8, colors.HexColor(self.C_BRAND)),
+            ('LEFTPADDING',   (0, 0), (-1, -1), 0),
+            ('RIGHTPADDING',  (0, 0), (-1, -1), 0),
+            ('TOPPADDING',    (0, 0), (-1, -1), 0),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
+        ]))
+        # Start a new page rather than leave a heading with no room for content under it
+        return [CondPageBreak(35*mm), Spacer(1, 6*mm), heading, Spacer(1, 3*mm)]
+
+    def _subheading(self, text):
+        from reportlab.platypus import CondPageBreak, Paragraph
+        from reportlab.lib.units import mm
+        return [CondPageBreak(25*mm), Paragraph(_xml_escape(text), self.styles['subsection'])]
+
+    def _kpi_row(self, items):
+        """A strip of headline figures shown above the first section."""
         from reportlab.platypus import Table, TableStyle, Spacer
         from reportlab.lib import colors
         from reportlab.lib.units import mm
-        if not rows:
-            return []
-        t = Table([[k, v] for k, v in rows], colWidths=[80*mm, 90*mm])
-        t.setStyle(TableStyle([
-            ('FONTNAME',       (0,0), (0,-1), 'Helvetica-Bold'),
-            ('FONTNAME',       (1,0), (1,-1), 'Helvetica'),
-            ('FONTSIZE',       (0,0), (-1,-1), 10),
-            ('TEXTCOLOR',      (0,0), (0,-1),  self._rl_color(self.MID_GRAY)),
-            ('TOPPADDING',     (0,0), (-1,-1), 5),
-            ('BOTTOMPADDING',  (0,0), (-1,-1), 5),
-            ('LEFTPADDING',    (0,0), (-1,-1), 8),
-            ('GRID',           (0,0), (-1,-1), 0.25, colors.HexColor('#DDDDDD')),
-        ]))
-        return [t, Spacer(1, 3*mm)]
 
-    def _data_table(self, headers, rows):
-        from reportlab.platypus import Table, TableStyle, Spacer
+        if not items:
+            return []
+        gap = 3*mm
+        col = (self._frame_width - gap * (len(items) - 1)) / len(items)
+        cells, widths = [], []
+        for i, (label, value) in enumerate(items):
+            if i:
+                cells.append('')
+                widths.append(gap)
+            cells.append([self._p(value, 'kpi_value'), self._p(label, 'kpi_label')])
+            widths.append(col)
+
+        table = Table([cells], colWidths=widths)
+        style = [
+            ('VALIGN',        (0, 0), (-1, -1), 'TOP'),
+            ('TOPPADDING',    (0, 0), (-1, -1), 6),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 7),
+            ('LEFTPADDING',   (0, 0), (-1, -1), 8),
+            ('RIGHTPADDING',  (0, 0), (-1, -1), 6),
+        ]
+        for c in range(0, len(cells), 2):
+            style += [
+                ('BACKGROUND', (c, 0), (c, 0), colors.HexColor(self.C_BRAND_TINT)),
+                ('LINEBEFORE', (c, 0), (c, 0), 2.5, colors.HexColor(self.C_BRAND)),
+            ]
+        table.setStyle(TableStyle(style))
+        return [Spacer(1, 5*mm), table]
+
+    def _kv_table(self, rows, colored_values=False):
+        from reportlab.platypus import Table, TableStyle
         from reportlab.lib import colors
         from reportlab.lib.units import mm
+
         if not rows:
             return []
-        t = Table([headers] + rows, repeatRows=1)
+        label_w = 60*mm
+        data = [[self._p(k, 'label'), self._p(v, 'value', colored=colored_values)] for k, v in rows]
+        t = Table(data, colWidths=[label_w, self._frame_width - label_w])
         t.setStyle(TableStyle([
-            ('BACKGROUND',    (0,0), (-1,0),  self._rl_color(self.BRAND_GREEN)),
-            ('TEXTCOLOR',     (0,0), (-1,0),  colors.white),
-            ('FONTNAME',      (0,0), (-1,0),  'Helvetica-Bold'),
-            ('FONTSIZE',      (0,0), (-1,0),  9),
-            ('FONTNAME',      (0,1), (-1,-1), 'Helvetica'),
-            ('FONTSIZE',      (0,1), (-1,-1), 9),
-            ('TOPPADDING',    (0,0), (-1,-1), 5),
-            ('BOTTOMPADDING', (0,0), (-1,-1), 5),
-            ('LEFTPADDING',   (0,0), (-1,-1), 6),
-            ('GRID',          (0,0), (-1,-1), 0.25, colors.HexColor('#DDDDDD')),
+            ('BACKGROUND',     (0, 0), (0, -1), colors.HexColor(self.C_LABEL_BG)),
+            ('VALIGN',         (0, 0), (-1, -1), 'TOP'),
+            ('TOPPADDING',     (0, 0), (-1, -1), 4),
+            ('BOTTOMPADDING',  (0, 0), (-1, -1), 4),
+            ('LEFTPADDING',    (0, 0), (-1, -1), 7),
+            ('RIGHTPADDING',   (0, 0), (-1, -1), 7),
+            ('LINEBELOW',      (0, 0), (-1, -1), 0.4, colors.HexColor(self.C_RULE)),
+            ('LINEABOVE',      (0, 0), (-1, 0), 0.4, colors.HexColor(self.C_RULE)),
         ]))
-        return [t, Spacer(1, 4*mm)]
+        return [t]
+
+    def _data_table(self, headers, rows, widths=None, right_align=(), colored=()):
+        """Full-width table. widths are relative weights per column; every cell wraps."""
+        from reportlab.platypus import Table, TableStyle
+        from reportlab.lib import colors
+
+        if not rows:
+            return []
+        weights = widths or [1] * len(headers)
+        total = float(sum(weights))
+        col_widths = [self._frame_width * w / total for w in weights]
+
+        head = [self._p(h, 'head_r' if i in right_align else 'head') for i, h in enumerate(headers)]
+        body = [
+            [
+                self._p(cell, 'cell_r' if i in right_align else 'cell', colored=i in colored)
+                for i, cell in enumerate(row)
+            ]
+            for row in rows
+        ]
+
+        t = Table([head] + body, colWidths=col_widths, repeatRows=1)
+        style = [
+            ('BACKGROUND',    (0, 0), (-1, 0), colors.HexColor(self.C_BRAND)),
+            ('VALIGN',        (0, 0), (-1, -1), 'TOP'),
+            ('TOPPADDING',    (0, 0), (-1, -1), 4),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
+            ('LEFTPADDING',   (0, 0), (-1, -1), 6),
+            ('RIGHTPADDING',  (0, 0), (-1, -1), 6),
+            ('LINEBELOW',     (0, 1), (-1, -1), 0.4, colors.HexColor(self.C_RULE)),
+        ]
+        for r in range(2, len(body) + 1, 2):
+            style.append(('BACKGROUND', (0, r), (-1, r), colors.HexColor(self.C_ZEBRA)))
+        t.setStyle(TableStyle(style))
+        return [t]
 
     def _format_gap(self, gap):
         if isinstance(gap, dict):
@@ -745,25 +1088,9 @@ class PDFExporter:
         return str(gap)
 
     def _bullet_list(self, items):
-        from reportlab.platypus import Paragraph, Spacer
-        from reportlab.lib.styles import ParagraphStyle
-        style = ParagraphStyle('Bullet', fontSize=10, fontName='Helvetica', leftIndent=12, spaceAfter=3)
-        elements = [Paragraph(f"• {_xml_escape(str(item))}", style) for item in items]
-        elements.append(Spacer(1, 4))
-        return elements
-
-    def _draw_header_footer(self, canvas, doc):
-        from reportlab.lib.units import mm
-        canvas.saveState()
-        canvas.setFont('Helvetica', 8)
-        canvas.setFillColorRGB(*self.MID_GRAY)
-        canvas.drawString(20*mm, 10*mm, f"Page {canvas.getPageNumber()}")
-        canvas.drawRightString(doc.pagesize[0] - 20*mm, 10*mm, "CarbonSentry — Confidential")
-        canvas.restoreState()
-
-    def _rl_color(self, rgb):
-        from reportlab.lib.colors import Color
-        return Color(*rgb)
+        from reportlab.platypus import Paragraph
+        style = self.styles['bullet']
+        return [Paragraph(f"• {_xml_escape(str(item))}", style) for item in items]
 
     def _report_type_label(self, rt):
         return {

@@ -8,17 +8,12 @@ from ai_validation.models import DocumentValidation, ExtractedMetadata, VendorRi
 from reports.compliance_engine import _first_number, generate_vendor_compliance_report
 from reports.models import Report
 from reports.services import PDFExporter
+from tests.pdf_text import flowable_texts
 from vendors.models import Document, DocumentType, Industry, Vendor
 
 
 def _texts(elements):
-    out = []
-    for e in elements:
-        if hasattr(e, "text"):
-            out.append(e.text)
-        elif hasattr(e, "_cellvalues"):
-            out.extend(str(c) for row in e._cellvalues for c in row)
-    return out
+    return flowable_texts(elements)
 
 
 def test_first_number_keeps_zero():

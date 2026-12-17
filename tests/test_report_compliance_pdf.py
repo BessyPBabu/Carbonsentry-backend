@@ -2,6 +2,7 @@ import pytest
 
 from reports.models import Report
 from reports.services import PDFExporter
+from tests.pdf_text import flowable_texts, table_rows
 from vendors.models import Industry, Vendor
 
 
@@ -22,13 +23,7 @@ def _report(org, user, vendor, data):
 
 
 def _texts(elements):
-    out = []
-    for e in elements:
-        if hasattr(e, "text"):
-            out.append(e.text)
-        elif hasattr(e, "_cellvalues"):
-            out.extend(str(c) for row in e._cellvalues for c in row)
-    return out
+    return flowable_texts(elements)
 
 
 @pytest.mark.django_db
@@ -69,11 +64,11 @@ class TestVendorPlaceholders:
             "name": "Pdf Vendor", "industry": industry, "country": None,
             "compliance_status": None, "risk_level": "",
         }})
-        cells = [row for e in PDFExporter()._build_body(report) if hasattr(e, "_cellvalues") for row in e._cellvalues]
-        table = dict(cells[:5])
+        rows = [r for r in table_rows(PDFExporter()._build_body(report)) if len(r) == 2]
+        table = dict(rows)
         assert table["Industry"] == "—"
         assert table["Country"] == "—"
         assert table["Compliance Status"] == "—"
         assert table["Risk Level"] == "—"
-        assert "None" not in [v for _, v in cells[:5]]
+        assert "None" not in [v for _, v in rows]
         assert PDFExporter().export(report).startswith(b"%PDF")

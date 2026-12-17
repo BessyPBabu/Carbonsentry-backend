@@ -11,6 +11,7 @@ from audit_logs.models import AuditLog
 from reports.models import Report
 from reports.services import PDFExporter, ReportGenerator
 from tests.conftest import _auth_client
+from tests.pdf_text import flowable_texts
 from tests.test_emissions_period import add_doc, industry, threshold, vendor  # noqa: F401
 from vendors.models import Document, Vendor
 
@@ -307,7 +308,7 @@ def test_pdf_cover_with_period_prints_both_dates(make_report):
 
     cover = PDFExporter()._build_cover(report)
 
-    assert "Period: 01 Jun 2024 to 30 Jun 2024" in [getattr(e, "text", "") for e in cover]
+    assert "01 Jun 2024 to 30 Jun 2024" in flowable_texts(cover)
 
 
 def test_document_audit_dates_documents_not_validation_runs(verified_org, vendor):
@@ -328,7 +329,7 @@ def test_pdf_cover_without_end_date_ends_period_at_generation_date(make_report):
 
     cover = PDFExporter()._build_cover(report)
 
-    assert "Period: 01 Jun 2024 to 02 Jul 2024" in [getattr(e, "text", "") for e in cover]
+    assert "01 Jun 2024 to 02 Jul 2024" in flowable_texts(cover)
 
 
 # ── Thresholds ───────────────────────────────────────────────────────────────
