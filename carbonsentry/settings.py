@@ -39,6 +39,9 @@ SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 USE_X_FORWARDED_HOST = True
 
 INSTALLED_APPS = [
+    # Must be first: makes `manage.py runserver` serve ASGI (HTTP + WebSocket)
+    # instead of plain WSGI, so local chat WebSockets work.
+    "daphne",
     "django_prometheus",
     "django.contrib.admin",
     "django.contrib.auth",
@@ -265,6 +268,8 @@ if REDIS_URL:
     CELERY_REDIS_MAX_CONNECTIONS = 5
     CELERY_RESULT_BACKEND_TRANSPORT_OPTIONS = {'max_connections': 5}
 
+    
+
     if REDIS_URL.startswith('rediss://'):
         _ssl_opts = {'ssl_cert_reqs': _ssl.CERT_NONE}
         CELERY_REDIS_BACKEND_USE_SSL = _ssl_opts
@@ -275,6 +280,7 @@ if REDIS_URL:
             'socket_connect_timeout': 15,
             'retry_on_timeout':       True,
         }
+
         CELERY_RESULT_BACKEND_TRANSPORT_OPTIONS = {
             'max_connections': 5,
             'socket_timeout':  15,
