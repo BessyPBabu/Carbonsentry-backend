@@ -7,3 +7,6 @@ __pycache__/
 media/
 staticfiles/
 db.sqlite3
+myenv/
+venv/
+.pytest_cache/

@@ -1,0 +1,162 @@
+# Render Blueprint for the Carbonsentry backend.
+# Render reads this file when you click New > Blueprint and pick this repo.
+# See DEPLOY.md for the full step-by-step guide.
+#
+# What it creates (about $7/month as written):
+#   carbonsentry-web     Daphne: API, admin and chat WebSockets   free (sleeps when idle)
+#   carbonsentry-worker  Celery worker + beat schedule            $7/month (no free workers)
+#   carbonsentry-db      Postgres                                 free (DELETED after 30 days)
+#   carbonsentry-redis   Key Value (Redis): Celery, chat, cache   free (in memory only)
+# Uploaded files go to Cloudflare R2 and email goes through Brevo (both free).
+#
+# For a site that stays awake and keeps its data, change:
+#   carbonsentry-web plan: free -> 0.5c-512mb   (+$7/month)
+#   carbonsentry-db  plan: free -> 0.1c-256mb   (+$6/month)
+
+databases:
+  - name: carbonsentry-db
+    plan: free
+    region: singapore
+    databaseName: carbonsentry
+    user: carbonsentry
+
+envVarGroups:
+  # Plain settings shared by the web service and the worker
+  - name: carbonsentry-shared
+    envVars:
+      - key: DJANGO_DEBUG
+        value: "False"
+      - key: ENVIRONMENT
+        value: production
+      - key: DJANGO_TIME_ZONE
+        value: UTC
+      - key: SECURE_COOKIES
+        value: "True"
+      # Free Render web services cannot use SMTP, so mail goes over Brevo's HTTPS API
+      - key: EMAIL_BACKEND
+        value: carbonsentry.email_backends.BrevoEmailBackend
+      - key: R2_BUCKET_NAME
+        value: carbonsentry-media
+
+services:
+  # Redis inside Render's private network. Upstash's free plan (500K commands a
+  # month) runs out fast with a Celery worker polling it all day.
+  - type: keyvalue
+    name: carbonsentry-redis
+    plan: free
+    region: singapore
+    maxmemoryPolicy: noeviction    # never drop queued Celery tasks
+    ipAllowList: []                # Render services only, nothing from outside
+
+  - type: web
+    name: carbonsentry-web
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    # Migrates, collects static files, then starts Daphne on $PORT
+    dockerCommand: ./entrypoint.sh web
+    healthCheckPath: /admin/login/
+    autoDeploy: true
+    envVars:
+      - fromGroup: carbonsentry-shared
+      - key: DATABASE_URL
+        fromDatabase:
+          name: carbonsentry-db
+          property: connectionString
+      - key: DJANGO_SECRET_KEY
+        generateValue: true
+      - key: METRICS_TOKEN
+        generateValue: true
+      # sync: false = Render asks you for the value when you create the Blueprint
+      - key: FRONTEND_URL               # https://<your-app>.vercel.app
+        sync: false
+      - key: CORS_ALLOWED_ORIGINS       # same as FRONTEND_URL
+        sync: false
+      - key: CSRF_TRUSTED_ORIGINS       # same as FRONTEND_URL
+        sync: false
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: carbonsentry-redis
+          property: connectionString
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: BREVO_API_KEY
+        sync: false
+      - key: DEFAULT_FROM_EMAIL         # CarbonSentry <the-sender-you-verified-in-brevo>
+        sync: false
+      - key: R2_ENDPOINT_URL            # https://<account-id>.r2.cloudflarestorage.com
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: GRAFANA_URL                # optional, your Grafana Cloud URL
+        sync: false
+
+  - type: worker
+    name: carbonsentry-worker
+    runtime: docker
+    plan: 0.5c-512mb
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    # One Celery worker that also runs the beat schedule (-B)
+    dockerCommand: ./entrypoint.sh celery
+    autoDeploy: true
+    envVars:
+      - fromGroup: carbonsentry-shared
+      - key: CELERY_EMBED_BEAT
+        value: "True"
+      - key: CELERY_CONCURRENCY
+        value: "2"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: carbonsentry-db
+          property: connectionString
+      # The worker uses the same secrets as the web service, copied from it
+      - key: DJANGO_SECRET_KEY
+        fromService:
+          type: web
+          name: carbonsentry-web
+          envVarKey: DJANGO_SECRET_KEY
+      - key: FRONTEND_URL
+        fromService:
+          type: web
+          name: carbonsentry-web
+          envVarKey: FRONTEND_URL
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: carbonsentry-redis
+          property: connectionString
+      - key: GEMINI_API_KEY
+        fromService:
+          type: web
+          name: carbonsentry-web
+          envVarKey: GEMINI_API_KEY
+      - key: BREVO_API_KEY
+        fromService:
+          type: web
+          name: carbonsentry-web
+          envVarKey: BREVO_API_KEY
+      - key: DEFAULT_FROM_EMAIL
+        fromService:
+          type: web
+          name: carbonsentry-web
+          envVarKey: DEFAULT_FROM_EMAIL
+      - key: R2_ENDPOINT_URL
+        fromService:
+          type: web
+          name: carbonsentry-web
+          envVarKey: R2_ENDPOINT_URL
+      - key: R2_ACCESS_KEY_ID
+        fromService:
+          type: web
+          name: carbonsentry-web
+          envVarKey: R2_ACCESS_KEY_ID
+      - key: R2_SECRET_ACCESS_KEY
+        fromService:
+          type: web
+          name: carbonsentry-web
+          envVarKey: R2_SECRET_ACCESS_KEY
