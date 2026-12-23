@@ -36,3 +36,12 @@ os.environ.pop("GEMINI_API_KEY", None)
 
 
 GRAFANA_URL    = ""
+
+# Tests never touch R2, and need no collectstatic manifest
+STORAGES = {
+    "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+    "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
+}
+
+# Tests never need the metrics token
+METRICS_TOKEN = ""

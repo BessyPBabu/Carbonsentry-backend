@@ -1,5 +1,8 @@
 import logging
+import os
 import re
+import shutil
+import tempfile
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout, as_completed
 from datetime import date
@@ -88,6 +91,40 @@ class ValidationOrchestrator:
         self.risk = RiskCalculator()
 
     def validate_document(self, document, validation) -> DocumentValidation:
+        self._temp_files = []
+        try:
+            return self._validate_document(document, validation)
+        finally:
+            for path in self._temp_files:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+    def _local_file_path(self, document) -> str:
+        """
+        A path on this machine for the document's file. With local storage it is
+        the stored file. With R2 (hosting) the file is copied to a temp file,
+        removed when the run ends, since the AI steps read it from disk.
+        """
+        if not document.file:
+            return ""
+        try:
+            return document.file.path
+        except NotImplementedError:
+            pass
+        suffix = os.path.splitext(document.file.name or "")[1].lower()
+        fd, tmp_path = tempfile.mkstemp(suffix=suffix)
+        self._temp_files.append(tmp_path)
+        try:
+            with os.fdopen(fd, "wb") as out, document.file.open("rb") as src:
+                shutil.copyfileobj(src, out)
+        except Exception as exc:  # missing object or storage error
+            logger.error("orchestrator: could not fetch file document=%s — %s", document.id, exc)
+            return ""
+        return tmp_path
+
+    def _validate_document(self, document, validation) -> DocumentValidation:
         logger.info("orchestrator: start document=%s validation=%s", document.id, validation.id)
 
         # The file this run is about; set by the task when it took the document
@@ -104,7 +141,7 @@ class ValidationOrchestrator:
             with self._guard(validation):
                 validation.save(update_fields=["status", "started_at"])
 
-        file_path = document.file.path if document.file else ""
+        file_path = self._local_file_path(document)
 
         # ── Gate 1: local fast-fail (no Gemini cost) ────────────────────────
         passed, reason = gate_run(file_path)

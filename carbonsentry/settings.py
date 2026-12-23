@@ -33,7 +33,16 @@ SECRET_KEY = os.getenv("DJANGO_SECRET_KEY")
 DEBUG = os.getenv("DJANGO_DEBUG", "False") == "True"
 
 
-ALLOWED_HOSTS = os.getenv("DJANGO_ALLOWED_HOSTS", "").split(",")
+def _csv_env(name, default=""):
+    return [item.strip() for item in os.getenv(name, default).split(",") if item.strip()]
+
+
+ALLOWED_HOSTS = _csv_env("DJANGO_ALLOWED_HOSTS")
+
+# Render sets this to the service's own onrender.com host name
+RENDER_EXTERNAL_HOSTNAME = os.getenv("RENDER_EXTERNAL_HOSTNAME", "")
+if RENDER_EXTERNAL_HOSTNAME and RENDER_EXTERNAL_HOSTNAME not in ALLOWED_HOSTS:
+    ALLOWED_HOSTS.append(RENDER_EXTERNAL_HOSTNAME)
 
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 USE_X_FORWARDED_HOST = True
@@ -79,16 +88,25 @@ MIDDLEWARE = [
 
 ROOT_URLCONF = "carbonsentry.urls"
 
-def _csv_env(name, default):
-    return [item.strip() for item in os.getenv(name, default).split(",") if item.strip()]
-
-
 CORS_ALLOWED_ORIGINS = _csv_env(
     "CORS_ALLOWED_ORIGINS",
     "http://localhost,http://localhost:3000,http://localhost:5173",
 )
 
 CSRF_TRUSTED_ORIGINS = _csv_env("CSRF_TRUSTED_ORIGINS", "http://localhost")
+if RENDER_EXTERNAL_HOSTNAME:
+    CSRF_TRUSTED_ORIGINS.append(f"https://{RENDER_EXTERNAL_HOSTNAME}")
+
+# Browser origins allowed to open the chat WebSocket. The frontend is on another
+# domain in production (Vercel), so its origin comes from CORS_ALLOWED_ORIGINS.
+WEBSOCKET_ALLOWED_ORIGINS = ALLOWED_HOSTS + CORS_ALLOWED_ORIGINS
+if DEBUG and not ALLOWED_HOSTS:
+    WEBSOCKET_ALLOWED_ORIGINS += ["localhost", "127.0.0.1", "[::1]"]
+
+# Behind HTTPS (Render): only send session and CSRF cookies over HTTPS
+SECURE_COOKIES = os.getenv("SECURE_COOKIES", "False") == "True"
+SESSION_COOKIE_SECURE = SECURE_COOKIES
+CSRF_COOKIE_SECURE = SECURE_COOKIES
 
 # Proxy IPs / CIDRs whose X-Forwarded-For is believed in audit entries
 TRUSTED_PROXIES = _csv_env("TRUSTED_PROXIES", "")
@@ -134,24 +152,27 @@ AUTH_USER_MODEL = 'accounts.User'
 # Database
 # https://docs.djangoproject.com/en/6.0/ref/settings/#databases
 
-DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.postgresql',
-        'NAME': os.getenv('DB_NAME'),
-        'USER': os.getenv('DB_USER'),
-        'PASSWORD': os.getenv('DB_PASSWORD'),
-        'HOST': os.getenv('DB_HOST'),
-        'PORT': os.getenv('DB_PORT'),
+# Hosted (Render): one DATABASE_URL. Local/Docker: the separate DB_* variables.
+if os.getenv("DATABASE_URL"):
+    DATABASES = {
+        "default": dj_database_url.parse(
+            os.environ["DATABASE_URL"],
+            conn_max_age=600,
+            conn_health_checks=True,
+            ssl_require=os.getenv("DB_SSL_REQUIRE", "False") == "True",
+        )
     }
-}
-
-# DATABASES = {
-#     "default": dj_database_url.config(
-#         default=os.getenv("DATABASE_URL"),
-#         conn_max_age=600,
-#         ssl_require=True,
-#     )
-# }
+else:
+    DATABASES = {
+        'default': {
+            'ENGINE': 'django.db.backends.postgresql',
+            'NAME': os.getenv('DB_NAME'),
+            'USER': os.getenv('DB_USER'),
+            'PASSWORD': os.getenv('DB_PASSWORD'),
+            'HOST': os.getenv('DB_HOST'),
+            'PORT': os.getenv('DB_PORT'),
+        }
+    }
 
 
 # Password validation
@@ -190,10 +211,37 @@ USE_TZ = True
 
 STATIC_URL = '/static/'
 STATIC_ROOT = BASE_DIR / 'staticfiles'
-STATICFILES_STORAGE = "whitenoise.storage.CompressedManifestStaticFilesStorage"
-
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
+
+# Uploaded documents. Locally they go to MEDIA_ROOT. When R2_BUCKET_NAME is set
+# (hosting), they go to a private Cloudflare R2 bucket, which the web service and
+# the Celery worker both read. Files are never public: users still download
+# them through DocumentFileView, which checks the organization.
+R2_BUCKET_NAME = os.getenv("R2_BUCKET_NAME", "")
+if R2_BUCKET_NAME:
+    _default_storage = {
+        "BACKEND": "storages.backends.s3.S3Storage",
+        "OPTIONS": {
+            "bucket_name": R2_BUCKET_NAME,
+            "endpoint_url": os.getenv("R2_ENDPOINT_URL"),
+            "access_key": os.getenv("R2_ACCESS_KEY_ID"),
+            "secret_key": os.getenv("R2_SECRET_ACCESS_KEY"),
+            "region_name": "auto",
+            "signature_version": "s3v4",
+            "location": "media",
+            "default_acl": None,
+            "querystring_auth": True,
+            "file_overwrite": False,
+        },
+    }
+else:
+    _default_storage = {"BACKEND": "django.core.files.storage.FileSystemStorage"}
+
+STORAGES = {
+    "default": _default_storage,
+    "staticfiles": {"BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage"},
+}
 MAX_DOCUMENT_UPLOAD_MB = 10
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
@@ -237,7 +285,11 @@ FRONTEND_URL = os.getenv(
     "http://localhost:5173"
 )
 
-EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
+# SMTP by default. On Render's free web plan SMTP ports are blocked, so set
+# EMAIL_BACKEND=carbonsentry.email_backends.BrevoEmailBackend and BREVO_API_KEY
+# to send through Brevo's HTTPS API instead.
+EMAIL_BACKEND = os.getenv("EMAIL_BACKEND", "django.core.mail.backends.smtp.EmailBackend")
+BREVO_API_KEY = os.getenv("BREVO_API_KEY", "")
 
 
 EMAIL_HOST = os.getenv("EMAIL_HOST", "localhost")
@@ -312,14 +364,17 @@ if REDIS_URL:
             'LOCATION': REDIS_URL,
             'OPTIONS': {
                 'CLIENT_CLASS': 'django_redis.client.DefaultClient',
-                'CONNECTION_POOL_KWARGS': {
-                    'max_connections': 5,
-                    'ssl_cert_reqs': _ssl.CERT_NONE,
-                },
+                # ssl_cert_reqs only for TLS (rediss://, Upstash); a plain redis://
+                # connection (Render Key Value, local Docker) rejects the argument
+                'CONNECTION_POOL_KWARGS': (
+                    {'max_connections': 5, 'ssl_cert_reqs': _ssl.CERT_NONE}
+                    if REDIS_URL.startswith('rediss://')
+                    else {'max_connections': 5}
+                ),
             },
         }
     }
-    print("Connected to Redis — Upstash")
+    print("Connected to Redis")
 
 else:
     CELERY_TASK_ALWAYS_EAGER     = True
@@ -356,3 +411,6 @@ CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
 GEMINI_API_KEY =os.getenv('GEMINI_API_KEY')
 
 GRAFANA_URL = os.getenv("GRAFANA_URL", "http://localhost/grafana/")
+
+# When set, /metrics needs "Authorization: Bearer <METRICS_TOKEN>" (hosting)
+METRICS_TOKEN = os.getenv("METRICS_TOKEN", "")
